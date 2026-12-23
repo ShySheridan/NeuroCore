@@ -1,20 +1,16 @@
-#include "network_test_helpers.h"
-#include "optimizer.h"
-
 #include <float.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 
-static const NeuroNetworkConfig binary_config = {
-    .input_size = 1, .hidden_size = 1, .output_size = 1,
-    .loss = NEURO_LOSS_BINARY_CROSS_ENTROPY,
-};
+#include "network_test_helpers.h"
+#include "optimizer.h"
 
-static void check_same_predictions(const NeuroNetwork *left, const NeuroNetwork *right,
-                                   const NeuroTensor *inputs, NeuroTensorShape output_shape)
+static void check_same_predictions(const struct NeuroNetwork *const left, const struct NeuroNetwork *const right,
+                                   const struct NeuroTensor *const inputs, struct NeuroTensorShape output_shape)
 {
-    NeuroTensor *left_predictions = create_tensor(output_shape);
-    NeuroTensor *right_predictions = create_tensor(output_shape);
+    struct NeuroTensor *left_predictions = create_tensor(output_shape);
+    struct NeuroTensor *right_predictions = create_tensor(output_shape);
     CHECK(neuro_network_predict(left_predictions, left, inputs) == NEURO_STATUS_OK);
     CHECK(neuro_network_predict(right_predictions, right, inputs) == NEURO_STATUS_OK);
     check_values(left_predictions, neuro_tensor_const_data(right_predictions),
@@ -25,25 +21,25 @@ static void check_same_predictions(const NeuroNetwork *left, const NeuroNetwork 
 
 static void test_seeded_initialization(void)
 {
-    NeuroNetworkConfig config = {
+    struct NeuroNetworkConfig config = {
         .input_size = 2, .hidden_size = 5, .output_size = 3,
         .loss = NEURO_LOSS_CATEGORICAL_CROSS_ENTROPY, .seed = 0,
     };
-    NeuroNetwork *first = create_network(config);
-    NeuroNetwork *same_seed = create_network(config);
+    struct NeuroNetwork *first = create_network(config);
+    struct NeuroNetwork *same_seed = create_network(config);
     config.seed = 1;
-    NeuroNetwork *other_seed = create_network(config);
-    const NeuroTensorShape output_shape = {.rank = 2, .dimensions = {3, 3}};
-    NeuroTensor *inputs = tensor_from_values(
-        (NeuroTensorShape){.rank = 2, .dimensions = {3, 2}}, (float[]){2, 1, -2, -1, 0, 0}, 6);
-    NeuroTensor *first_predictions = create_tensor(output_shape);
-    NeuroTensor *other_predictions = create_tensor(output_shape);
+    struct NeuroNetwork *other_seed = create_network(config);
+    const struct NeuroTensorShape output_shape = {.rank = 2, .dimensions = {3, 3}};
+    struct NeuroTensor *inputs = tensor_from_values(
+        (struct NeuroTensorShape){.rank = 2, .dimensions = {3, 2}}, (const float[]){2, 1, -2, -1, 0, 0}, 6);
+    struct NeuroTensor *first_predictions = create_tensor(output_shape);
+    struct NeuroTensor *other_predictions = create_tensor(output_shape);
 
     check_same_predictions(first, same_seed, inputs, output_shape);
     CHECK(neuro_network_predict(first_predictions, first, inputs) == NEURO_STATUS_OK);
     CHECK(neuro_network_predict(other_predictions, other_seed, inputs) == NEURO_STATUS_OK);
-    const float *first_values = neuro_tensor_const_data(first_predictions);
-    const float *other_values = neuro_tensor_const_data(other_predictions);
+    const float *const first_values = neuro_tensor_const_data(first_predictions);
+    const float *const other_values = neuro_tensor_const_data(other_predictions);
     bool different = false;
     for (size_t index = 0; index < 6; ++index) {
         different = different || fabsf(first_values[index] - other_values[index]) > 1e-6f;
@@ -64,13 +60,13 @@ static void test_seeded_initialization(void)
 
 static void test_sgd_step(void)
 {
-    const NeuroTensorShape shape = {.rank = 1, .dimensions = {3}};
-    NeuroTensor *parameters = tensor_from_values(shape, (float[]){1, -2, 4}, 3);
-    NeuroTensor *gradients = tensor_from_values(shape, (float[]){-2, 1, -1}, 3);
-    NeuroTensor *wrong_shape = create_tensor((NeuroTensorShape){.rank = 2, .dimensions = {1, 3}});
+    const struct NeuroTensorShape shape = {.rank = 1, .dimensions = {3}};
+    struct NeuroTensor *parameters = tensor_from_values(shape, (const float[]){1, -2, 4}, 3);
+    struct NeuroTensor *gradients = tensor_from_values(shape, (const float[]){-2, 1, -1}, 3);
+    struct NeuroTensor *wrong_shape = create_tensor((struct NeuroTensorShape){.rank = 2, .dimensions = {1, 3}});
 
     CHECK(neuro_sgd_step(parameters, gradients, 0.25f) == NEURO_STATUS_OK);
-    check_values(parameters, (float[]){1.5f, -2.25f, 4.25f}, 3);
+    check_values(parameters, (const float[]){1.5f, -2.25f, 4.25f}, 3);
     CHECK(neuro_sgd_step(parameters, wrong_shape, 0.25f) == NEURO_STATUS_INVALID_SHAPE);
     CHECK(neuro_sgd_step(parameters, gradients, 0.0f) == NEURO_STATUS_INVALID_ARGUMENT);
     CHECK(neuro_sgd_step(parameters, gradients, INFINITY) == NEURO_STATUS_INVALID_ARGUMENT);
@@ -78,28 +74,30 @@ static void test_sgd_step(void)
     neuro_tensor_data(parameters)[2] = FLT_MAX;
     neuro_tensor_data(gradients)[2] = -FLT_MAX;
     CHECK(neuro_sgd_step(parameters, gradients, 1.0f) == NEURO_STATUS_INVALID_DATA);
-    check_values(parameters, (float[]){1.5f, -2.25f, FLT_MAX}, 3);
+    check_values(parameters, (const float[]){1.5f, -2.25f, FLT_MAX}, 3);
 
+    CHECK(neuro_sgd_step(parameters, parameters, 0.5f) == NEURO_STATUS_OK);
+    check_values(parameters, (const float[]){0.75f, -1.125f, FLT_MAX / 2.0f}, 3);
     neuro_tensor_destroy(&wrong_shape);
     neuro_tensor_destroy(&gradients);
     neuro_tensor_destroy(&parameters);
 }
 
-static void test_batch_update_and_retry(void)
+static void test_batch_update_and_retry(struct NeuroNetworkConfig binary_config)
 {
-    const NeuroTensorShape shape = {.rank = 2, .dimensions = {1, 1}};
-    NeuroNetwork *network = create_network(binary_config);
-    NeuroTensor *inputs = tensor_from_values(shape, (float[]){4}, 1);
-    NeuroTensor *targets = create_tensor(shape);
-    NeuroTensor *out = create_tensor(shape);
-    set_parameters(network, binary_config, (float[]){1}, (float[]){0},
-                   (float[]){0.125f}, (float[]){-0.5f});
+    const struct NeuroTensorShape shape = {.rank = 2, .dimensions = {1, 1}};
+    struct NeuroNetwork *network = create_network(binary_config);
+    struct NeuroTensor *inputs = tensor_from_values(shape, (const float[]){4}, 1);
+    struct NeuroTensor *targets = create_tensor(shape);
+    struct NeuroTensor *out = create_tensor(shape);
+    set_parameters(network, binary_config, (const float[]){1}, (const float[]){0},
+                   (const float[]){0.125f}, (const float[]){-0.5f});
 
     float loss = 7.0f;
     CHECK(neuro_network_train_batch(&loss, network, inputs, targets, FLT_MAX) == NEURO_STATUS_INVALID_DATA);
     CHECK(loss == 7.0f);
     CHECK(neuro_network_predict(out, network, inputs) == NEURO_STATUS_OK);
-    check_values(out, (float[]){0.5f}, 1);
+    check_values(out, (const float[]){0.5f}, 1);
 
     CHECK(neuro_network_train_batch(&loss, network, inputs, targets, 0.25f) == NEURO_STATUS_OK);
     check_close(loss, log(2.0), 1e-7);
@@ -114,14 +112,14 @@ static void test_batch_update_and_retry(void)
     neuro_network_destroy(&network);
 }
 
-static void test_full_batch_training(void)
+static void test_full_batch_training(struct NeuroNetworkConfig binary_config)
 {
-    const NeuroTensorShape shape = {.rank = 2, .dimensions = {2, 1}};
-    const NeuroTrainingConfig config = {.epochs = 3, .batch_size = SIZE_MAX, .learning_rate = 0.2f};
-    NeuroNetwork *network = create_network(binary_config);
-    NeuroNetwork *reference = create_network(binary_config);
-    NeuroTensor *inputs = tensor_from_values(shape, (float[]){-1, 1}, 2);
-    NeuroTensor *targets = tensor_from_values(shape, (float[]){0, 1}, 2);
+    const struct NeuroTensorShape shape = {.rank = 2, .dimensions = {2, 1}};
+    const struct NeuroTrainingConfig config = {.epochs = 3, .batch_size = SIZE_MAX, .learning_rate = 0.2f};
+    struct NeuroNetwork *network = create_network(binary_config);
+    struct NeuroNetwork *reference = create_network(binary_config);
+    struct NeuroTensor *inputs = tensor_from_values(shape, (const float[]){-1, 1}, 2);
+    struct NeuroTensor *targets = tensor_from_values(shape, (const float[]){0, 1}, 2);
 
     float expected = 0.0f;
     for (size_t epoch = 0; epoch < config.epochs; ++epoch) {
@@ -142,19 +140,19 @@ static void test_full_batch_training(void)
 
 static void test_minibatch_training(void)
 {
-    const NeuroNetworkConfig model_config = {
+    const struct NeuroNetworkConfig model_config = {
         .input_size = 2, .hidden_size = 3, .output_size = 3,
         .loss = NEURO_LOSS_CATEGORICAL_CROSS_ENTROPY, .seed = 7,
     };
-    const NeuroTrainingConfig config = {.epochs = 2, .batch_size = 2, .learning_rate = 0.15f};
-    const NeuroTensorShape output_shape = {.rank = 2, .dimensions = {5, 3}};
+    const struct NeuroTrainingConfig config = {.epochs = 2, .batch_size = 2, .learning_rate = 0.15f};
+    const struct NeuroTensorShape output_shape = {.rank = 2, .dimensions = {5, 3}};
     const float input_values[] = {1, 0, 0, 1, -1, 0, 1, 1, 0, -1};
     const float target_values[] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1};
-    NeuroNetwork *network = create_network(model_config);
-    NeuroNetwork *reference = create_network(model_config);
-    NeuroTensor *inputs = tensor_from_values(
-        (NeuroTensorShape){.rank = 2, .dimensions = {5, 2}}, input_values, 10);
-    NeuroTensor *targets = tensor_from_values(output_shape, target_values, 15);
+    struct NeuroNetwork *network = create_network(model_config);
+    struct NeuroNetwork *reference = create_network(model_config);
+    struct NeuroTensor *inputs = tensor_from_values(
+        (struct NeuroTensorShape){.rank = 2, .dimensions = {5, 2}}, input_values, 10);
+    struct NeuroTensor *targets = tensor_from_values(output_shape, target_values, 15);
 
     const size_t offsets[] = {0, 2, 4, 5};
     float batch_losses[3] = {0};
@@ -162,10 +160,10 @@ static void test_minibatch_training(void)
         for (size_t batch = 0; batch < 3; ++batch) {
             const size_t offset = offsets[batch];
             const size_t rows = offsets[batch + 1] - offset;
-            NeuroTensor *batch_inputs = tensor_from_values(
-                (NeuroTensorShape){.rank = 2, .dimensions = {rows, 2}}, input_values + 2 * offset, 2 * rows);
-            NeuroTensor *batch_targets = tensor_from_values(
-                (NeuroTensorShape){.rank = 2, .dimensions = {rows, 3}}, target_values + 3 * offset, 3 * rows);
+            struct NeuroTensor *batch_inputs = tensor_from_values(
+                (struct NeuroTensorShape){.rank = 2, .dimensions = {rows, 2}}, input_values + 2 * offset, 2 * rows);
+            struct NeuroTensor *batch_targets = tensor_from_values(
+                (struct NeuroTensorShape){.rank = 2, .dimensions = {rows, 3}}, target_values + 3 * offset, 3 * rows);
             CHECK(neuro_network_train_batch(&batch_losses[batch], reference, batch_inputs, batch_targets,
                                             config.learning_rate) == NEURO_STATUS_OK);
             neuro_tensor_destroy(&batch_targets);
@@ -186,24 +184,24 @@ static void test_minibatch_training(void)
     neuro_network_destroy(&network);
 }
 
-static void test_training_stops_at_invalid_batch(void)
+static void test_training_stops_at_invalid_batch(struct NeuroNetworkConfig binary_config)
 {
-    const NeuroTensorShape shape = {.rank = 2, .dimensions = {3, 1}};
-    const NeuroTensorShape batch_shape = {.rank = 2, .dimensions = {2, 1}};
-    const NeuroTrainingConfig config = {.epochs = 2, .batch_size = 2, .learning_rate = 0.2f};
-    NeuroNetwork *network = create_network(binary_config);
-    NeuroNetwork *reference = create_network(binary_config);
-    NeuroTensor *inputs = tensor_from_values(shape, (float[]){1, 2, 3}, 3);
-    NeuroTensor *targets = tensor_from_values(shape, (float[]){0, 1, 0.5f}, 3);
-    NeuroTensor *batch_inputs = tensor_from_values(batch_shape, (float[]){1, 2}, 2);
-    NeuroTensor *batch_targets = tensor_from_values(batch_shape, (float[]){0, 1}, 2);
-    set_parameters(network, binary_config, (float[]){1}, (float[]){0},
-                   (float[]){0}, (float[]){0});
-    set_parameters(reference, binary_config, (float[]){1}, (float[]){0},
-                   (float[]){0}, (float[]){0});
+    const struct NeuroTensorShape shape = {.rank = 2, .dimensions = {3, 1}};
+    const struct NeuroTensorShape batch_shape = {.rank = 2, .dimensions = {2, 1}};
+    const struct NeuroTrainingConfig config = {.epochs = 2, .batch_size = 2, .learning_rate = 0.2f};
+    struct NeuroNetwork *network = create_network(binary_config);
+    struct NeuroNetwork *reference = create_network(binary_config);
+    struct NeuroTensor *inputs = tensor_from_values(shape, (const float[]){1, 2, 3}, 3);
+    struct NeuroTensor *targets = tensor_from_values(shape, (const float[]){0, 1, 0.5f}, 3);
+    struct NeuroTensor *batch_inputs = tensor_from_values(batch_shape, (const float[]){1, 2}, 2);
+    struct NeuroTensor *batch_targets = tensor_from_values(batch_shape, (const float[]){0, 1}, 2);
+    set_parameters(network, binary_config, (const float[]){1}, (const float[]){0},
+                   (const float[]){0}, (const float[]){0});
+    set_parameters(reference, binary_config, (const float[]){1}, (const float[]){0},
+                   (const float[]){0}, (const float[]){0});
 
     float loss = 7.0f;
-    const NeuroTrainingConfig no_batches = {.epochs = 2, .batch_size = 0, .learning_rate = 0.2f};
+    const struct NeuroTrainingConfig no_batches = {.epochs = 2, .batch_size = 0, .learning_rate = 0.2f};
     CHECK(neuro_network_train(&loss, network, inputs, targets, no_batches) == NEURO_STATUS_INVALID_ARGUMENT);
     CHECK(neuro_network_train(&loss, network, inputs, batch_targets, config) == NEURO_STATUS_INVALID_SHAPE);
     check_same_predictions(network, reference, inputs, shape);
@@ -225,11 +223,15 @@ static void test_training_stops_at_invalid_batch(void)
 
 int main(void)
 {
+    const struct NeuroNetworkConfig binary_config = {
+        .input_size = 1, .hidden_size = 1, .output_size = 1,
+        .loss = NEURO_LOSS_BINARY_CROSS_ENTROPY,
+    };
     test_seeded_initialization();
     test_sgd_step();
-    test_batch_update_and_retry();
-    test_full_batch_training();
+    test_batch_update_and_retry(binary_config);
+    test_full_batch_training(binary_config);
     test_minibatch_training();
-    test_training_stops_at_invalid_batch();
+    test_training_stops_at_invalid_batch(binary_config);
     return EXIT_SUCCESS;
 }

@@ -1,11 +1,32 @@
+#if defined(__unix__) || defined(__APPLE__)
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
+#endif
+
 #include "dataset.h"
 
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#elif defined(_WIN32)
+#include <io.h>
+#include <sys/stat.h>
+#endif
 
 #include "random_internal.h"
 
 enum {
+    IDX_IMAGE_HEADER = 16,
+    IDX_LABEL_HEADER = 8,
     IDX_IMAGE_MAGIC = 2051,
     IDX_LABEL_MAGIC = 2049,
 };
@@ -16,13 +37,13 @@ struct NeuroDataset {
     unsigned char *labels;
 };
 
-static uint32_t read_be32(const unsigned char *bytes)
+static uint32_t read_be32(const unsigned char *const bytes)
 {
     return ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16) |
            ((uint32_t)bytes[2] << 8) | (uint32_t)bytes[3];
 }
 
-static NeuroStatus read_exact(FILE *file, void *out, size_t size)
+static NeuroStatus read_exact(FILE *const file, void *const out, size_t size)
 {
     if (fread(out, 1, size, file) == size) {
         return NEURO_STATUS_OK;
@@ -30,105 +51,175 @@ static NeuroStatus read_exact(FILE *file, void *out, size_t size)
     return ferror(file) ? NEURO_STATUS_IO_ERROR : NEURO_STATUS_INVALID_DATA;
 }
 
-/* Проверяет размер до выделения памяти по значениям из заголовка IDX. */
-static NeuroStatus check_file_size(FILE *file, size_t header_size, size_t payload_size)
+static FILE *open_idx(const char *const path)
 {
-    if (fseek(file, 0, SEEK_END) != 0) {
-        return NEURO_STATUS_IO_ERROR;
+#if defined(__unix__) || defined(__APPLE__)
+    /* FIFO без писателя блокирует обычный fopen ещё до проверки типа файла. */
+    const int descriptor = open(path, O_RDONLY | O_NONBLOCK | O_NOCTTY);
+    if (descriptor < 0) {
+        return NULL;
     }
-    const long length = ftell(file);
-    if (length < 0 || fseek(file, (long)header_size, SEEK_SET) != 0) {
-        return NEURO_STATUS_IO_ERROR;
+    struct stat info;
+    if (fstat(descriptor, &info) == 0 && S_ISREG(info.st_mode)) {
+        FILE *const stream = fdopen(descriptor, "rb");
+        if (stream != NULL) {
+            return stream;
+        }
     }
-    return (uintmax_t)length == header_size + payload_size
-        ? NEURO_STATUS_OK
-        : NEURO_STATUS_INVALID_DATA;
+    close(descriptor);
+    return NULL;
+#else
+    return fopen(path, "rb");
+#endif
 }
 
-static NeuroStatus load_records(NeuroDataset **out, FILE *image_file, FILE *label_file)
+static NeuroStatus check_file_size(FILE *const file, size_t header_size, size_t payload_size)
 {
-    unsigned char image_header[16];
-    unsigned char label_header[8];
-    NeuroStatus status = read_exact(image_file, image_header, sizeof(image_header));
-    if (status == NEURO_STATUS_OK) {
-        status = read_exact(label_file, label_header, sizeof(label_header));
+#if defined(__unix__) || defined(__APPLE__)
+    struct stat info;
+    if (fstat(fileno(file), &info) != 0 || info.st_size < 0) {
+        return NEURO_STATUS_IO_ERROR;
     }
-    if (status != NEURO_STATUS_OK) {
-        return status;
+    return (uintmax_t)info.st_size == header_size + payload_size
+        ? NEURO_STATUS_OK : NEURO_STATUS_INVALID_DATA;
+#elif defined(_WIN32)
+    struct _stat64 info;
+    if (_fstat64(_fileno(file), &info) != 0 || (info.st_mode & _S_IFMT) != _S_IFREG ||
+        info.st_size < 0) {
+        return NEURO_STATUS_IO_ERROR;
     }
+    return (uintmax_t)info.st_size == header_size + payload_size
+        ? NEURO_STATUS_OK : NEURO_STATUS_INVALID_DATA;
+#else
+    /* Для бинарных потоков ISO C не гарантирует поддержку SEEK_END. */
+    (void)header_size;
+    unsigned char buffer[BUFSIZ];
+    fpos_t position;
+    if (fgetpos(file, &position) != 0) {
+        return NEURO_STATUS_IO_ERROR;
+    }
+    size_t remaining = payload_size;
+    while (remaining > 0) {
+        const size_t chunk = remaining < sizeof(buffer) ? remaining : sizeof(buffer);
+        const NeuroStatus status = read_exact(file, buffer, chunk);
+        if (status != NEURO_STATUS_OK) {
+            return status;
+        }
+        remaining -= chunk;
+    }
+    if (fgetc(file) != EOF) {
+        return NEURO_STATUS_INVALID_DATA;
+    }
+    if (ferror(file) || fsetpos(file, &position) != 0) {
+        return NEURO_STATUS_IO_ERROR;
+    }
+    return NEURO_STATUS_OK;
+#endif
+}
 
-    const uint32_t count = read_be32(image_header + 4);
-    if (read_be32(image_header) != IDX_IMAGE_MAGIC || read_be32(label_header) != IDX_LABEL_MAGIC ||
-        count == 0 || read_be32(label_header + 4) != count ||
-        read_be32(image_header + 8) != NEURO_MNIST_SIDE ||
-        read_be32(image_header + 12) != NEURO_MNIST_SIDE) {
+static NeuroStatus parse_headers(const unsigned char *const images, const unsigned char *const labels,
+                                 size_t *const out_count)
+{
+    const uint32_t count = read_be32(images + 4);
+    if (read_be32(images) != IDX_IMAGE_MAGIC || read_be32(labels) != IDX_LABEL_MAGIC ||
+        count == 0 || read_be32(labels + 4) != count ||
+        read_be32(images + 8) != NEURO_MNIST_SIDE || read_be32(images + 12) != NEURO_MNIST_SIDE) {
         return NEURO_STATUS_INVALID_DATA;
     }
 
-    const uintmax_t max_count = (SIZE_MAX - sizeof(image_header)) / NEURO_MNIST_PIXELS;
+    const uintmax_t max_count = (SIZE_MAX - IDX_IMAGE_HEADER) / NEURO_MNIST_PIXELS;
     if ((uintmax_t)count > max_count) {
         return NEURO_STATUS_SIZE_OVERFLOW;
     }
-    const size_t rows = (size_t)count;
-    const size_t image_bytes = rows * NEURO_MNIST_PIXELS;
-    status = check_file_size(image_file, sizeof(image_header), image_bytes);
+    *out_count = (size_t)count;
+    return NEURO_STATUS_OK;
+}
+
+static NeuroStatus read_headers(FILE *const images, FILE *const labels, size_t *const count)
+{
+    unsigned char image_header[IDX_IMAGE_HEADER];
+    unsigned char label_header[IDX_LABEL_HEADER];
+    NeuroStatus status = read_exact(images, image_header, sizeof(image_header));
     if (status == NEURO_STATUS_OK) {
-        status = check_file_size(label_file, sizeof(label_header), rows);
+        status = read_exact(labels, label_header, sizeof(label_header));
     }
+    if (status == NEURO_STATUS_OK) {
+        status = parse_headers(image_header, label_header, count);
+    }
+    if (status == NEURO_STATUS_OK) {
+        status = check_file_size(images, sizeof(image_header), *count * NEURO_MNIST_PIXELS);
+    }
+    if (status == NEURO_STATUS_OK) {
+        status = check_file_size(labels, sizeof(label_header), *count);
+    }
+    return status;
+}
+
+static bool labels_valid(const unsigned char *const labels, size_t count)
+{
+    for (size_t row = 0; row < count; ++row) {
+        if (labels[row] >= NEURO_MNIST_CLASSES) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static NeuroStatus load_records(struct NeuroDataset **const out, FILE *const images, FILE *const labels)
+{
+    size_t count = 0;
+    NeuroStatus status = read_headers(images, labels, &count);
     if (status != NEURO_STATUS_OK) {
         return status;
     }
 
-    NeuroDataset *dataset = malloc(sizeof(*dataset));
+    struct NeuroDataset *dataset = malloc(sizeof(*dataset));
     if (dataset == NULL) {
         return NEURO_STATUS_OUT_OF_MEMORY;
     }
-    *dataset = (NeuroDataset){.count = rows};
+    const size_t image_bytes = count * NEURO_MNIST_PIXELS;
+    dataset->count = count;
     dataset->images = malloc(image_bytes);
-    dataset->labels = malloc(rows);
+    dataset->labels = malloc(count);
     if (dataset->images == NULL || dataset->labels == NULL) {
         neuro_dataset_destroy(&dataset);
         return NEURO_STATUS_OUT_OF_MEMORY;
     }
 
-    status = read_exact(image_file, dataset->images, image_bytes);
+    status = read_exact(images, dataset->images, image_bytes);
     if (status == NEURO_STATUS_OK) {
-        status = read_exact(label_file, dataset->labels, rows);
+        status = read_exact(labels, dataset->labels, count);
+    }
+    if (status == NEURO_STATUS_OK && !labels_valid(dataset->labels, count)) {
+        status = NEURO_STATUS_INVALID_DATA;
     }
     if (status != NEURO_STATUS_OK) {
         neuro_dataset_destroy(&dataset);
         return status;
     }
-    for (size_t row = 0; row < rows; ++row) {
-        if (dataset->labels[row] >= NEURO_MNIST_CLASSES) {
-            neuro_dataset_destroy(&dataset);
-            return NEURO_STATUS_INVALID_DATA;
-        }
-    }
-
     *out = dataset;
     return NEURO_STATUS_OK;
 }
 
-NeuroStatus neuro_dataset_load_mnist(NeuroDataset **out,
-                                     const char *images_path,
-                                     const char *labels_path)
+NeuroStatus neuro_dataset_load_mnist(struct NeuroDataset **const out,
+                                     const char *const images_path,
+                                     const char *const labels_path)
 {
     if (out == NULL || *out != NULL || images_path == NULL || labels_path == NULL) {
         return NEURO_STATUS_INVALID_ARGUMENT;
     }
 
-    FILE *images = fopen(images_path, "rb");
+    FILE *const images = open_idx(images_path);
     if (images == NULL) {
         return NEURO_STATUS_IO_ERROR;
     }
-    FILE *labels = fopen(labels_path, "rb");
+    FILE *const labels = open_idx(labels_path);
     if (labels == NULL) {
         fclose(images);
         return NEURO_STATUS_IO_ERROR;
     }
 
-    NeuroDataset *dataset = NULL;
+    struct NeuroDataset *dataset = NULL;
     NeuroStatus status = load_records(&dataset, images, labels);
     const int labels_close = fclose(labels);
     const int images_close = fclose(images);
@@ -142,7 +233,7 @@ NeuroStatus neuro_dataset_load_mnist(NeuroDataset **out,
     return status;
 }
 
-void neuro_dataset_destroy(NeuroDataset **dataset)
+void neuro_dataset_destroy(struct NeuroDataset **const dataset)
 {
     if (dataset == NULL || *dataset == NULL) {
         return;
@@ -154,15 +245,15 @@ void neuro_dataset_destroy(NeuroDataset **dataset)
     *dataset = NULL;
 }
 
-size_t neuro_dataset_size(const NeuroDataset *dataset)
+size_t neuro_dataset_size(const struct NeuroDataset *const dataset)
 {
     return dataset == NULL ? 0 : dataset->count;
 }
 
-NeuroStatus neuro_dataset_copy_batch(NeuroTensor *out_inputs,
-                                     NeuroTensor *out_targets,
-                                     const NeuroDataset *dataset,
-                                     const size_t *indices,
+NeuroStatus neuro_dataset_copy_batch(struct NeuroTensor *const out_inputs,
+                                     struct NeuroTensor *const out_targets,
+                                     const struct NeuroDataset *const dataset,
+                                     const size_t *const indices,
                                      size_t batch_size)
 {
     if (out_inputs == NULL || out_targets == NULL || out_inputs == out_targets ||
@@ -170,8 +261,8 @@ NeuroStatus neuro_dataset_copy_batch(NeuroTensor *out_inputs,
         return NEURO_STATUS_INVALID_ARGUMENT;
     }
 
-    const NeuroTensorShape inputs_shape = neuro_tensor_shape(out_inputs);
-    const NeuroTensorShape targets_shape = neuro_tensor_shape(out_targets);
+    const struct NeuroTensorShape inputs_shape = neuro_tensor_shape(out_inputs);
+    const struct NeuroTensorShape targets_shape = neuro_tensor_shape(out_targets);
     if (inputs_shape.rank != 2 || targets_shape.rank != 2 ||
         inputs_shape.dimensions[0] != batch_size || targets_shape.dimensions[0] != batch_size ||
         inputs_shape.dimensions[1] != NEURO_MNIST_PIXELS ||
@@ -184,13 +275,13 @@ NeuroStatus neuro_dataset_copy_batch(NeuroTensor *out_inputs,
         }
     }
 
-    float *inputs = neuro_tensor_data(out_inputs);
-    float *targets = neuro_tensor_data(out_targets);
+    float *const inputs = neuro_tensor_data(out_inputs);
+    float *const targets = neuro_tensor_data(out_targets);
     for (size_t row = 0; row < batch_size; ++row) {
         const size_t index = indices[row];
-        const unsigned char *image = dataset->images + index * NEURO_MNIST_PIXELS;
-        float *input_row = inputs + row * NEURO_MNIST_PIXELS;
-        float *target_row = targets + row * NEURO_MNIST_CLASSES;
+        const unsigned char *const image = dataset->images + index * NEURO_MNIST_PIXELS;
+        float *const input_row = inputs + row * NEURO_MNIST_PIXELS;
+        float *const target_row = targets + row * NEURO_MNIST_CLASSES;
         for (size_t pixel = 0; pixel < NEURO_MNIST_PIXELS; ++pixel) {
             input_row[pixel] = (float)image[pixel] / 255.0f;
         }
@@ -201,7 +292,7 @@ NeuroStatus neuro_dataset_copy_batch(NeuroTensor *out_inputs,
     return NEURO_STATUS_OK;
 }
 
-NeuroStatus neuro_dataset_shuffle_indices(size_t *indices, size_t count, uint64_t *state)
+NeuroStatus neuro_dataset_shuffle_indices(size_t *const indices, size_t count, uint64_t *const state)
 {
     if (state == NULL || (indices == NULL && count != 0)) {
         return NEURO_STATUS_INVALID_ARGUMENT;

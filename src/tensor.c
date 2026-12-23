@@ -1,3 +1,7 @@
+#if defined(__APPLE__)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "tensor_internal.h"
 
 #include <float.h>
@@ -7,71 +11,133 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _MSC_VER
+#include <malloc.h>
+#endif
+
+#if defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
+#error "NeuroCore requires finite-value checks. Disable fast-math and finite-math-only."
+#endif
+
 _Static_assert(CHAR_BIT == 8 && sizeof(float) == 4 && FLT_RADIX == 2 &&
                    FLT_MANT_DIG == 24 && FLT_MIN_EXP == -125 && FLT_MAX_EXP == 128,
                "NeuroCore requires a binary32 float");
+_Static_assert(sizeof(double) == 8 && DBL_MANT_DIG == 53 && DBL_MIN_EXP == -1021 && DBL_MAX_EXP == 1024,
+               "NeuroCore requires a binary64 double");
 
 struct NeuroTensor {
-    NeuroTensorShape shape;
+    struct NeuroTensorShape shape;
     size_t element_count;
-    float data[];
+    size_t capacity;
+    _Alignas(NEURO_TENSOR_ALIGNMENT) float data[];
 };
 
-bool neuro_tensor_same_shape(const NeuroTensor *left, const NeuroTensor *right)
+bool neuro_tensor_same_shape(const struct NeuroTensor *const left, const struct NeuroTensor *const right)
 {
     return left->shape.rank == right->shape.rank &&
            left->shape.dimensions[0] == right->shape.dimensions[0] &&
            left->shape.dimensions[1] == right->shape.dimensions[1];
 }
 
-NeuroStatus neuro_tensor_create(NeuroTensor **out, NeuroTensorShape shape)
+static NeuroStatus tensor_layout(struct NeuroTensorShape *const normalized, size_t *const count,
+                                 struct NeuroTensorShape shape)
 {
-    if (out == NULL || *out != NULL) {
-        return NEURO_STATUS_INVALID_ARGUMENT;
-    }
     if (shape.rank > NEURO_TENSOR_MAX_RANK) {
         return NEURO_STATUS_INVALID_SHAPE;
     }
 
-    NeuroTensorShape normalized = {.rank = shape.rank};
-    size_t element_count = 1;
-
+    *normalized = (struct NeuroTensorShape){.rank = shape.rank};
+    size_t elements = 1;
     for (size_t axis = 0; axis < shape.rank; ++axis) {
         const size_t dimension = shape.dimensions[axis];
         if (dimension == 0) {
             return NEURO_STATUS_INVALID_SHAPE;
         }
-        if (element_count > SIZE_MAX / dimension) {
+        if (elements > SIZE_MAX / dimension) {
             return NEURO_STATUS_SIZE_OVERFLOW;
         }
-
-        normalized.dimensions[axis] = dimension;
-        element_count *= dimension;
+        normalized->dimensions[axis] = dimension;
+        elements *= dimension;
     }
 
-    if (element_count > (SIZE_MAX - sizeof(NeuroTensor)) / sizeof(float)) {
+    /* aligned_alloc требует размер, кратный выравниванию. */
+    const size_t overhead = sizeof(struct NeuroTensor) + NEURO_TENSOR_ALIGNMENT - 1;
+    if (elements > (SIZE_MAX - overhead) / sizeof(float)) {
         return NEURO_STATUS_SIZE_OVERFLOW;
     }
-
-    const size_t allocation_size = sizeof(NeuroTensor) + element_count * sizeof(float);
-    NeuroTensor *tensor = calloc(1, allocation_size);
-    if (tensor == NULL) {
-        return NEURO_STATUS_OUT_OF_MEMORY;
-    }
-
-    tensor->shape = normalized;
-    tensor->element_count = element_count;
-    *out = tensor;
+    *count = elements;
     return NEURO_STATUS_OK;
 }
 
-NeuroStatus neuro_tensor_clone(NeuroTensor **out, const NeuroTensor *source)
+static struct NeuroTensor *allocate_tensor(size_t count)
 {
-    if (source == NULL) {
+    const size_t bytes = sizeof(struct NeuroTensor) + count * sizeof(float);
+    const size_t rounded = (bytes + NEURO_TENSOR_ALIGNMENT - 1) / NEURO_TENSOR_ALIGNMENT
+                           * NEURO_TENSOR_ALIGNMENT;
+#ifdef NEUROCORE_TRACE_TENSOR_ALLOCATIONS
+    neuro_trace_tensor_allocation();
+#endif
+#ifdef _MSC_VER
+    return _aligned_malloc(rounded, NEURO_TENSOR_ALIGNMENT);
+#elif defined(__APPLE__)
+    void *storage = NULL;
+    return posix_memalign(&storage, NEURO_TENSOR_ALIGNMENT, rounded) == 0 ? storage : NULL;
+#else
+    return aligned_alloc(NEURO_TENSOR_ALIGNMENT, rounded);
+#endif
+}
+
+static void release_tensor(struct NeuroTensor *const tensor)
+{
+#ifdef _MSC_VER
+    _aligned_free(tensor);
+#else
+    free(tensor);
+#endif
+}
+
+NeuroStatus neuro_tensor_prepare(struct NeuroTensor **const out, struct NeuroTensorShape shape)
+{
+    if (out == NULL) {
+        return NEURO_STATUS_INVALID_ARGUMENT;
+    }
+    struct NeuroTensorShape normalized;
+    size_t count = 0;
+    const NeuroStatus status = tensor_layout(&normalized, &count, shape);
+    if (status != NEURO_STATUS_OK) {
+        return status;
+    }
+
+    if (*out == NULL || (*out)->capacity < count) {
+        struct NeuroTensor *const tensor = allocate_tensor(count);
+        if (tensor == NULL) {
+            return NEURO_STATUS_OUT_OF_MEMORY;
+        }
+        tensor->capacity = count;
+        release_tensor(*out);
+        *out = tensor;
+    }
+    (*out)->shape = normalized;
+    (*out)->element_count = count;
+    return NEURO_STATUS_OK;
+}
+
+NeuroStatus neuro_tensor_create(struct NeuroTensor **const out, struct NeuroTensorShape shape)
+{
+    if (out == NULL || *out != NULL) {
+        return NEURO_STATUS_INVALID_ARGUMENT;
+    }
+    const NeuroStatus status = neuro_tensor_prepare(out, shape);
+    return status == NEURO_STATUS_OK ? neuro_tensor_fill(*out, 0.0f) : status;
+}
+
+NeuroStatus neuro_tensor_clone(struct NeuroTensor **const out, const struct NeuroTensor *const source)
+{
+    if (source == NULL || out == NULL || *out != NULL) {
         return NEURO_STATUS_INVALID_ARGUMENT;
     }
 
-    const NeuroStatus status = neuro_tensor_create(out, source->shape);
+    const NeuroStatus status = neuro_tensor_prepare(out, source->shape);
     if (status != NEURO_STATUS_OK) {
         return status;
     }
@@ -80,17 +146,17 @@ NeuroStatus neuro_tensor_clone(NeuroTensor **out, const NeuroTensor *source)
     return NEURO_STATUS_OK;
 }
 
-void neuro_tensor_destroy(NeuroTensor **tensor)
+void neuro_tensor_destroy(struct NeuroTensor **const tensor)
 {
     if (tensor == NULL) {
         return;
     }
 
-    free(*tensor);
+    release_tensor(*tensor);
     *tensor = NULL;
 }
 
-NeuroStatus neuro_tensor_fill(NeuroTensor *tensor, float value)
+NeuroStatus neuro_tensor_fill(struct NeuroTensor *const tensor, float value)
 {
     if (tensor == NULL) {
         return NEURO_STATUS_INVALID_ARGUMENT;
@@ -103,7 +169,7 @@ NeuroStatus neuro_tensor_fill(NeuroTensor *tensor, float value)
     return NEURO_STATUS_OK;
 }
 
-NeuroStatus neuro_tensor_copy(NeuroTensor *destination, const NeuroTensor *source)
+NeuroStatus neuro_tensor_copy(struct NeuroTensor *const destination, const struct NeuroTensor *const source)
 {
     if (destination == NULL || source == NULL) {
         return NEURO_STATUS_INVALID_ARGUMENT;
@@ -117,27 +183,49 @@ NeuroStatus neuro_tensor_copy(NeuroTensor *destination, const NeuroTensor *sourc
     return NEURO_STATUS_OK;
 }
 
-NeuroTensorShape neuro_tensor_shape(const NeuroTensor *tensor)
+struct NeuroTensorShape neuro_tensor_shape(const struct NeuroTensor *const tensor)
 {
-    return tensor->shape;
+    return tensor != NULL ? tensor->shape
+                          : (struct NeuroTensorShape){.rank = NEURO_TENSOR_MAX_RANK + 1};
 }
 
-size_t neuro_tensor_element_count(const NeuroTensor *tensor)
+size_t neuro_tensor_element_count(const struct NeuroTensor *const tensor)
 {
-    return tensor->element_count;
+    return tensor != NULL ? tensor->element_count : 0;
 }
 
-float *neuro_tensor_data(NeuroTensor *tensor)
+float *neuro_tensor_data(struct NeuroTensor *const tensor)
 {
-    return tensor->data;
+    return tensor != NULL ? tensor->data : NULL;
 }
 
-const float *neuro_tensor_const_data(const NeuroTensor *tensor)
+const float *neuro_tensor_const_data(const struct NeuroTensor *const tensor)
 {
-    return tensor->data;
+    return tensor != NULL ? tensor->data : NULL;
 }
 
-bool neuro_tensor_is_finite(const NeuroTensor *tensor)
+bool neuro_tensor_contains(const struct NeuroTensor *const tensor, const float *const value)
+{
+    if (tensor == NULL || value == NULL) {
+        return false;
+    }
+#if defined(UINTPTR_MAX) && (defined(__APPLE__) || defined(__linux__) || defined(_WIN32))
+    /* value может указывать за пределы тензора. На платформах с линейной
+     * адресацией проверяем диапазон по целочисленным адресам. */
+    const uintptr_t start = (uintptr_t)tensor->data;
+    const uintptr_t address = (uintptr_t)value;
+    return address >= start && address - start < tensor->element_count * sizeof(float);
+#else
+    for (size_t i = 0; i < tensor->element_count; ++i) {
+        if (value == &tensor->data[i]) {
+            return true;
+        }
+    }
+    return false;
+#endif
+}
+
+bool neuro_tensor_is_finite(const struct NeuroTensor *const tensor)
 {
     for (size_t index = 0; index < tensor->element_count; ++index) {
         if (!isfinite(tensor->data[index])) {
@@ -147,9 +235,9 @@ bool neuro_tensor_is_finite(const NeuroTensor *tensor)
     return true;
 }
 
-static NeuroStatus validate_elementwise(const NeuroTensor *out,
-                                        const NeuroTensor *left,
-                                        const NeuroTensor *right)
+static NeuroStatus validate_elementwise(const struct NeuroTensor *const out,
+                                        const struct NeuroTensor *const left,
+                                        const struct NeuroTensor *const right)
 {
     if (out == NULL || left == NULL || right == NULL) {
         return NEURO_STATUS_INVALID_ARGUMENT;
@@ -160,9 +248,9 @@ static NeuroStatus validate_elementwise(const NeuroTensor *out,
     return NEURO_STATUS_OK;
 }
 
-NeuroStatus neuro_tensor_add(NeuroTensor *out,
-                            const NeuroTensor *left,
-                            const NeuroTensor *right)
+NeuroStatus neuro_tensor_add(struct NeuroTensor *const out,
+                            const struct NeuroTensor *const left,
+                            const struct NeuroTensor *const right)
 {
     const NeuroStatus status = validate_elementwise(out, left, right);
     if (status != NEURO_STATUS_OK) {
@@ -175,9 +263,9 @@ NeuroStatus neuro_tensor_add(NeuroTensor *out,
     return NEURO_STATUS_OK;
 }
 
-NeuroStatus neuro_tensor_subtract(NeuroTensor *out,
-                                 const NeuroTensor *left,
-                                 const NeuroTensor *right)
+NeuroStatus neuro_tensor_subtract(struct NeuroTensor *const out,
+                                 const struct NeuroTensor *const left,
+                                 const struct NeuroTensor *const right)
 {
     const NeuroStatus status = validate_elementwise(out, left, right);
     if (status != NEURO_STATUS_OK) {
@@ -190,9 +278,9 @@ NeuroStatus neuro_tensor_subtract(NeuroTensor *out,
     return NEURO_STATUS_OK;
 }
 
-NeuroStatus neuro_tensor_multiply(NeuroTensor *out,
-                                 const NeuroTensor *left,
-                                 const NeuroTensor *right)
+NeuroStatus neuro_tensor_multiply(struct NeuroTensor *const out,
+                                 const struct NeuroTensor *const left,
+                                 const struct NeuroTensor *const right)
 {
     const NeuroStatus status = validate_elementwise(out, left, right);
     if (status != NEURO_STATUS_OK) {
@@ -205,7 +293,7 @@ NeuroStatus neuro_tensor_multiply(NeuroTensor *out,
     return NEURO_STATUS_OK;
 }
 
-NeuroStatus neuro_tensor_scale(NeuroTensor *out, const NeuroTensor *input, float factor)
+NeuroStatus neuro_tensor_scale(struct NeuroTensor *const out, const struct NeuroTensor *const input, float factor)
 {
     if (out == NULL || input == NULL) {
         return NEURO_STATUS_INVALID_ARGUMENT;
@@ -220,9 +308,9 @@ NeuroStatus neuro_tensor_scale(NeuroTensor *out, const NeuroTensor *input, float
     return NEURO_STATUS_OK;
 }
 
-NeuroStatus neuro_tensor_sum(float *out_sum, const NeuroTensor *input)
+NeuroStatus neuro_tensor_sum(float *const out_sum, const struct NeuroTensor *const input)
 {
-    if (out_sum == NULL || input == NULL) {
+    if (out_sum == NULL || input == NULL || neuro_tensor_contains(input, out_sum)) {
         return NEURO_STATUS_INVALID_ARGUMENT;
     }
 
@@ -234,7 +322,7 @@ NeuroStatus neuro_tensor_sum(float *out_sum, const NeuroTensor *input)
     return NEURO_STATUS_OK;
 }
 
-NeuroStatus neuro_tensor_sum_rows(NeuroTensor *out, const NeuroTensor *matrix)
+NeuroStatus neuro_tensor_sum_rows(struct NeuroTensor *const out, const struct NeuroTensor *const matrix)
 {
     if (out == NULL || matrix == NULL) {
         return NEURO_STATUS_INVALID_ARGUMENT;
@@ -249,7 +337,7 @@ NeuroStatus neuro_tensor_sum_rows(NeuroTensor *out, const NeuroTensor *matrix)
 
     (void)neuro_tensor_fill(out, 0.0f);
     for (size_t row = 0; row < rows; ++row) {
-        const float *input_row = matrix->data + row * columns;
+        const float *const input_row = matrix->data + row * columns;
         for (size_t column = 0; column < columns; ++column) {
             out->data[column] += input_row[column];
         }
@@ -257,7 +345,7 @@ NeuroStatus neuro_tensor_sum_rows(NeuroTensor *out, const NeuroTensor *matrix)
     return NEURO_STATUS_OK;
 }
 
-NeuroStatus neuro_tensor_transpose(NeuroTensor *out, const NeuroTensor *matrix)
+NeuroStatus neuro_tensor_transpose(struct NeuroTensor *const out, const struct NeuroTensor *const matrix)
 {
     if (out == NULL || matrix == NULL || out == matrix) {
         return NEURO_STATUS_INVALID_ARGUMENT;
@@ -270,18 +358,17 @@ NeuroStatus neuro_tensor_transpose(NeuroTensor *out, const NeuroTensor *matrix)
         return NEURO_STATUS_INVALID_SHAPE;
     }
 
-    for (size_t row = 0; row < rows; ++row) {
-        const float *input_row = matrix->data + row * columns;
-        for (size_t column = 0; column < columns; ++column) {
-            out->data[column * rows + row] = input_row[column];
+    for (size_t column = 0; column < columns; ++column) {
+        for (size_t row = 0; row < rows; ++row) {
+            out->data[column * rows + row] = matrix->data[row * columns + column];
         }
     }
     return NEURO_STATUS_OK;
 }
 
-NeuroStatus neuro_tensor_add_bias(NeuroTensor *out,
-                                 const NeuroTensor *matrix,
-                                 const NeuroTensor *bias)
+NeuroStatus neuro_tensor_add_bias(struct NeuroTensor *const out,
+                                 const struct NeuroTensor *const matrix,
+                                 const struct NeuroTensor *const bias)
 {
     if (out == NULL || matrix == NULL || bias == NULL) {
         return NEURO_STATUS_INVALID_ARGUMENT;
@@ -295,8 +382,8 @@ NeuroStatus neuro_tensor_add_bias(NeuroTensor *out,
     }
 
     for (size_t row = 0; row < rows; ++row) {
-        const float *input_row = matrix->data + row * columns;
-        float *out_row = out->data + row * columns;
+        const float *const input_row = matrix->data + row * columns;
+        float *const out_row = out->data + row * columns;
         for (size_t column = 0; column < columns; ++column) {
             out_row[column] = input_row[column] + bias->data[column];
         }

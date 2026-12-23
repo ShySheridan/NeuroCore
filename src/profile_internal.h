@@ -5,13 +5,29 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct NeuroNetwork;
+
+struct EpochProfile {
+    uint64_t forward_ns;
+    uint64_t backward_ns;
+    size_t batches;
+    bool clock_failed;
+};
+
+struct EpochTimes {
+    double forward;
+    double backward;
+    double epoch;
+    size_t batches;
+};
+
+struct EpochProfile *neuro_network_profile(struct NeuroNetwork *network);
 uint64_t neuro_profile_now_ns(void);
-uint64_t neuro_profile_start_epochs(void);
+uint64_t neuro_profile_start_epochs(struct NeuroNetwork *network);
+void neuro_profile_record_passes(struct EpochProfile *profile, uint64_t forward_start,
+                                 uint64_t backward_start);
 
-/* Добавляет время прямого и обратного проходов текущего батча. */
-void neuro_profile_record_passes(uint64_t forward_start, uint64_t backward_start);
-
-/* Печатает время в секундах в среднем за одну из измеренных эпох. */
-bool neuro_profile_report_epochs(const char *workload, size_t epochs, uint64_t epoch_start);
+struct EpochTimes neuro_profile_mean(const struct EpochProfile *profile, size_t epochs,
+                                     uint64_t start, uint64_t end);
 
 #endif

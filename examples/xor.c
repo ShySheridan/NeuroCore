@@ -1,104 +1,159 @@
-#include "network.h"
-
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "network.h"
 #ifdef NEUROCORE_ENABLE_PROFILING
-#include "profile_internal.h"
+#include "profile_report.h"
 #endif
 
-int main(void)
+enum { XOR_ROWS = 4 };
+
+struct XorExample {
+    bool left;
+    bool right;
+    bool expected;
+};
+
+struct XorRun {
+    struct NeuroNetwork *network;
+    struct NeuroTensor *inputs;
+    struct NeuroTensor *targets;
+    struct NeuroTensor *probabilities;
+    float initial_loss;
+    float final_loss;
+#ifdef NEUROCORE_ENABLE_PROFILING
+    struct EpochTimes times;
+#endif
+};
+
+struct XorResult {
+    bool predictions[XOR_ROWS];
+    bool passed;
+};
+
+static NeuroStatus prepare(struct XorRun *const run, const struct XorExample *const examples)
 {
-    const struct {
-        int left;
-        int right;
-        int expected;
-    } examples[] = {{0, 0, 0}, {0, 1, 1}, {1, 0, 1}, {1, 1, 0}};
-    const size_t rows = sizeof(examples) / sizeof(examples[0]);
-    const NeuroTensorShape input_shape = {.rank = 2, .dimensions = {rows, 2}};
-    const NeuroTensorShape output_shape = {.rank = 2, .dimensions = {rows, 1}};
-    const NeuroNetworkConfig model = {
+    const struct NeuroNetworkConfig model = {
         .input_size = 2, .hidden_size = 4, .output_size = 1,
         .loss = NEURO_LOSS_BINARY_CROSS_ENTROPY, .seed = 1,
     };
-    /* Каждый шаг градиентного спуска использует всю таблицу истинности. */
-    const NeuroTrainingConfig training = {
-        .epochs = 1000, .batch_size = rows, .learning_rate = 0.25f,
-    };
-
-    NeuroNetwork *network = NULL;
-    NeuroTensor *inputs = NULL;
-    NeuroTensor *targets = NULL;
-    NeuroTensor *predictions = NULL;
-    float initial_loss = 0.0f;
-    float training_loss = 0.0f;
-    float final_loss = 0.0f;
-    int result = EXIT_FAILURE;
-
-    NeuroStatus status = neuro_network_create(&network, model);
+    const struct NeuroTensorShape inputs = {.rank = 2, .dimensions = {XOR_ROWS, model.input_size}};
+    const struct NeuroTensorShape outputs = {.rank = 2, .dimensions = {XOR_ROWS, model.output_size}};
+    NeuroStatus status = neuro_network_create(&run->network, model);
     if (status == NEURO_STATUS_OK) {
-        status = neuro_tensor_create(&inputs, input_shape);
+        status = neuro_tensor_create(&run->inputs, inputs);
     }
     if (status == NEURO_STATUS_OK) {
-        status = neuro_tensor_create(&targets, output_shape);
-    }
-    if (status == NEURO_STATUS_OK) {
-        status = neuro_tensor_create(&predictions, output_shape);
-    }
-    if (status == NEURO_STATUS_OK) {
-        float *features = neuro_tensor_data(inputs);
-        float *labels = neuro_tensor_data(targets);
-        for (size_t row = 0; row < rows; ++row) {
-            features[2 * row] = (float)examples[row].left;
-            features[2 * row + 1] = (float)examples[row].right;
-            labels[row] = (float)examples[row].expected;
-        }
-        status = neuro_network_evaluate(predictions, &initial_loss, network, inputs, targets);
-    }
-    if (status == NEURO_STATUS_OK) {
-#ifdef NEUROCORE_ENABLE_PROFILING
-        const uint64_t epoch_start = neuro_profile_start_epochs();
-#endif
-        status = neuro_network_train(&training_loss, network, inputs, targets, training);
-#ifdef NEUROCORE_ENABLE_PROFILING
-        if (status == NEURO_STATUS_OK && !neuro_profile_report_epochs("XOR", training.epochs, epoch_start)) {
-            status = NEURO_STATUS_IO_ERROR;
-        }
-#endif
-    }
-    if (status == NEURO_STATUS_OK) {
-        status = neuro_network_evaluate(predictions, &final_loss, network, inputs, targets);
+        status = neuro_tensor_create(&run->targets, outputs);
     }
     if (status != NEURO_STATUS_OK) {
-        fprintf(stderr, "Ошибка выполнения XOR (код %d).\n", (int)status);
-        goto cleanup;
+        return status;
     }
+    float *const features = neuro_tensor_data(run->inputs);
+    float *const labels = neuro_tensor_data(run->targets);
+    for (size_t row = 0; row < XOR_ROWS; ++row) {
+        features[2 * row] = (float)examples[row].left;
+        features[2 * row + 1] = (float)examples[row].right;
+        labels[row] = (float)examples[row].expected;
+    }
+    return neuro_tensor_create(&run->probabilities, outputs);
+}
 
-    printf("BCE до обучения %.6f, после обучения %.6f.\n", (double)initial_loss, (double)final_loss);
-    const float *probabilities = neuro_tensor_const_data(predictions);
-    bool all_correct = true;
-    for (size_t row = 0; row < rows; ++row) {
-        const int predicted = probabilities[row] >= 0.5f ? 1 : 0;
-        printf("%d XOR %d = %d (p(1) = %.6f, ожидаемый класс %d)\n",
-               examples[row].left, examples[row].right,
-               predicted, (double)probabilities[row], examples[row].expected);
-        all_correct = all_correct && predicted == examples[row].expected;
+static NeuroStatus train(struct XorRun *const run, const struct NeuroTrainingConfig training)
+{
+    const NeuroStatus initial = neuro_network_evaluate(run->probabilities, &run->initial_loss,
+                                                       run->network, run->inputs, run->targets);
+    if (initial != NEURO_STATUS_OK) {
+        return initial;
     }
+#ifdef NEUROCORE_ENABLE_PROFILING
+    const uint64_t start = neuro_profile_start_epochs(run->network);
+#endif
+    float loss = 0.0f;
+    const NeuroStatus status = neuro_network_train(&loss, run->network, run->inputs, run->targets, training);
+    if (status != NEURO_STATUS_OK) {
+        return status;
+    }
+#ifdef NEUROCORE_ENABLE_PROFILING
+    run->times = finish_profile(run->network, training.epochs, start);
+#endif
+    return neuro_network_evaluate(run->probabilities, &run->final_loss,
+                                  run->network, run->inputs, run->targets);
+}
 
-    const bool loss_decreased = final_loss < initial_loss;
-    if (!loss_decreased) {
-        fputs("Средняя BCE после обучения должна быть ниже начальной.\n", stderr);
+static struct XorResult evaluate_result(const struct XorRun *const run,
+                                       const struct XorExample *const examples)
+{
+    const float *const probabilities = neuro_tensor_const_data(run->probabilities);
+    struct XorResult result = {.passed = run->final_loss < run->initial_loss};
+    for (size_t row = 0; row < XOR_ROWS; ++row) {
+        result.predictions[row] = probabilities[row] >= 0.5f;
+        result.passed = result.passed && result.predictions[row] == examples[row].expected;
     }
-    if (!all_correct) {
-        fputs("Неверное предсказание для одного или нескольких входов XOR.\n", stderr);
-    }
-    result = loss_decreased && all_correct ? EXIT_SUCCESS : EXIT_FAILURE;
-
-cleanup:
-    neuro_tensor_destroy(&predictions);
-    neuro_tensor_destroy(&targets);
-    neuro_tensor_destroy(&inputs);
-    neuro_network_destroy(&network);
     return result;
+}
+
+static bool print_result(const struct XorRun *const run, const struct XorExample *const examples,
+                         const struct XorResult *const result)
+{
+    if (printf("BCE до обучения %.6f, после обучения %.6f.\n",
+               (double)run->initial_loss, (double)run->final_loss) < 0) {
+        return false;
+    }
+    const float *const probabilities = neuro_tensor_const_data(run->probabilities);
+    for (size_t row = 0; row < XOR_ROWS; ++row) {
+        if (printf("%d XOR %d = %d (p(1) = %.6f, ожидаемый класс %d)\n",
+                   examples[row].left, examples[row].right, result->predictions[row],
+                   (double)probabilities[row], examples[row].expected) < 0) {
+            return false;
+        }
+    }
+    return fflush(stdout) == 0;
+}
+
+static bool print_report(const struct XorRun *const run, const struct XorExample *const examples,
+                         const struct XorResult *const result)
+{
+    if (!print_result(run, examples, result)) {
+        fputs("Не удалось записать результат XOR.\n", stderr);
+        return false;
+    }
+    if (!result->passed) {
+        return fputs("Проверка XOR требует снижения BCE и четырёх правильных ответов.\n", stderr) != EOF;
+    }
+    return true;
+}
+
+int main(void)
+{
+    const struct XorExample examples[XOR_ROWS] = {
+        {false, false, false},
+        {false, true, true},
+        {true, false, true},
+        {true, true, false},
+    };
+    const struct NeuroTrainingConfig training = {
+        .epochs = 1000, .batch_size = XOR_ROWS, .learning_rate = 0.25f,
+    };
+    struct XorRun run = {0};
+    NeuroStatus status = prepare(&run, examples);
+    if (status == NEURO_STATUS_OK) {
+        status = train(&run, training);
+    }
+    bool passed = false;
+    if (status == NEURO_STATUS_OK) {
+        const struct XorResult result = evaluate_result(&run, examples);
+        passed = print_report(&run, examples, &result) && result.passed;
+#ifdef NEUROCORE_ENABLE_PROFILING
+        passed = print_profile("XOR", training.epochs, run.times) && passed;
+#endif
+    } else {
+        fprintf(stderr, "Ошибка выполнения XOR (код %d).\n", (int)status);
+    }
+    neuro_tensor_destroy(&run.probabilities);
+    neuro_tensor_destroy(&run.targets);
+    neuro_tensor_destroy(&run.inputs);
+    neuro_network_destroy(&run.network);
+    return passed ? EXIT_SUCCESS : EXIT_FAILURE;
 }

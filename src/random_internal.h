@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-static inline uint64_t neuro_splitmix64(uint64_t *state)
+static inline uint64_t neuro_splitmix64(uint64_t *const state)
 {
     *state += UINT64_C(0x9e3779b97f4a7c15);
     uint64_t value = *state;

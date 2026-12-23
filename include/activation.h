@@ -3,20 +3,22 @@
 
 #include "tensor.h"
 
-/* ReLU и Sigmoid принимают тензоры одинаковой формы с конечными значениями.
- * Допустима запись на месте. */
-NeuroStatus neuro_relu(NeuroTensor *out, const NeuroTensor *input);
-NeuroStatus neuro_sigmoid(NeuroTensor *out, const NeuroTensor *input);
+/* При ошибке все функции активации сохраняют содержимое выхода. */
+
+/* ReLU и Sigmoid принимают конечные входные значения.
+ * Формы входа и выхода совпадают. Допустима запись на месте. */
+NeuroStatus neuro_relu(struct NeuroTensor *out, const struct NeuroTensor *input);
+NeuroStatus neuro_sigmoid(struct NeuroTensor *out, const struct NeuroTensor *input);
 
 /* Пропускает входящий градиент там, где значение до активации строго
  * положительно. Все три тензора имеют одинаковую форму. Допустима запись
  * результата в один из входных тензоров. */
-NeuroStatus neuro_relu_backward(NeuroTensor *out,
-                                const NeuroTensor *upstream,
-                                const NeuroTensor *preactivation);
+NeuroStatus neuro_relu_backward(struct NeuroTensor *out,
+                                const struct NeuroTensor *upstream,
+                                const struct NeuroTensor *preactivation);
 
 /* Нормализует каждую строку матрицы конечных логитов [B, K].
  * Результат имеет ту же форму. Допустима запись на месте. */
-NeuroStatus neuro_softmax(NeuroTensor *out, const NeuroTensor *logits);
+NeuroStatus neuro_softmax(struct NeuroTensor *out, const struct NeuroTensor *logits);
 
 #endif

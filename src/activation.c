@@ -1,9 +1,12 @@
 #include "activation.h"
 
+#include <math.h>
+#include <stdbool.h>
+
 #include "logits_internal.h"
 #include "tensor_internal.h"
 
-static NeuroStatus validate_activation(const NeuroTensor *out, const NeuroTensor *input,
+static NeuroStatus validate_activation(const struct NeuroTensor *const out, const struct NeuroTensor *const input,
                                        bool require_matrix)
 {
     if (out == NULL || input == NULL) {
@@ -19,7 +22,7 @@ static NeuroStatus validate_activation(const NeuroTensor *out, const NeuroTensor
     return NEURO_STATUS_OK;
 }
 
-NeuroStatus neuro_relu(NeuroTensor *out, const NeuroTensor *input)
+NeuroStatus neuro_relu(struct NeuroTensor *const out, const struct NeuroTensor *const input)
 {
     const NeuroStatus status = validate_activation(out, input, false);
     if (status != NEURO_STATUS_OK) {
@@ -27,15 +30,15 @@ NeuroStatus neuro_relu(NeuroTensor *out, const NeuroTensor *input)
     }
 
     const size_t count = neuro_tensor_element_count(input);
-    const float *values = neuro_tensor_const_data(input);
-    float *result = neuro_tensor_data(out);
+    const float *const values = neuro_tensor_const_data(input);
+    float *const result = neuro_tensor_data(out);
     for (size_t index = 0; index < count; ++index) {
         result[index] = values[index] > 0.0f ? values[index] : 0.0f;
     }
     return NEURO_STATUS_OK;
 }
 
-NeuroStatus neuro_sigmoid(NeuroTensor *out, const NeuroTensor *input)
+NeuroStatus neuro_sigmoid(struct NeuroTensor *const out, const struct NeuroTensor *const input)
 {
     const NeuroStatus status = validate_activation(out, input, false);
     if (status != NEURO_STATUS_OK) {
@@ -43,19 +46,19 @@ NeuroStatus neuro_sigmoid(NeuroTensor *out, const NeuroTensor *input)
     }
 
     const size_t count = neuro_tensor_element_count(input);
-    const float *values = neuro_tensor_const_data(input);
-    float *result = neuro_tensor_data(out);
+    const float *const values = neuro_tensor_const_data(input);
+    float *const result = neuro_tensor_data(out);
     for (size_t index = 0; index < count; ++index) {
-        const float value = values[index];
-        const float decay = expf(-fabsf(value));
-        result[index] = (value >= 0.0f ? 1.0f : decay) / (1.0f + decay);
+        const double value = (double)values[index];
+        const double decay = exp(-fabs(value));
+        result[index] = (float)neuro_sigmoid_from_decay(value, decay);
     }
     return NEURO_STATUS_OK;
 }
 
-NeuroStatus neuro_relu_backward(NeuroTensor *out,
-                                const NeuroTensor *upstream,
-                                const NeuroTensor *preactivation)
+NeuroStatus neuro_relu_backward(struct NeuroTensor *const out,
+                                const struct NeuroTensor *const upstream,
+                                const struct NeuroTensor *const preactivation)
 {
     NeuroStatus status = validate_activation(out, upstream, false);
     if (status == NEURO_STATUS_OK) {
@@ -66,36 +69,33 @@ NeuroStatus neuro_relu_backward(NeuroTensor *out,
     }
 
     const size_t count = neuro_tensor_element_count(out);
-    const float *gradients = neuro_tensor_const_data(upstream);
-    const float *values = neuro_tensor_const_data(preactivation);
-    float *result = neuro_tensor_data(out);
+    const float *const gradients = neuro_tensor_const_data(upstream);
+    const float *const values = neuro_tensor_const_data(preactivation);
+    float *const result = neuro_tensor_data(out);
     for (size_t index = 0; index < count; ++index) {
         result[index] = values[index] > 0.0f ? gradients[index] : 0.0f;
     }
     return NEURO_STATUS_OK;
 }
 
-NeuroStatus neuro_softmax(NeuroTensor *out, const NeuroTensor *logits)
+NeuroStatus neuro_softmax(struct NeuroTensor *const out, const struct NeuroTensor *const logits)
 {
     const NeuroStatus status = validate_activation(out, logits, true);
     if (status != NEURO_STATUS_OK) {
         return status;
     }
 
-    const NeuroTensorShape shape = neuro_tensor_shape(logits);
+    const struct NeuroTensorShape shape = neuro_tensor_shape(logits);
     const size_t columns = shape.dimensions[1];
-    const float *values = neuro_tensor_const_data(logits);
-    float *result = neuro_tensor_data(out);
+    const float *const values = neuro_tensor_const_data(logits);
+    float *const result = neuro_tensor_data(out);
 
     for (size_t row = 0; row < shape.dimensions[0]; ++row) {
-        const float *input_row = values + row * columns;
-        float *output_row = result + row * columns;
-        double maximum = 0.0;
-        const double denominator = 1.0 + neuro_shifted_exp_tail(input_row, columns, &maximum);
-
-        for (size_t column = 0; column < columns; ++column) {
-            output_row[column] = (float)(exp((double)input_row[column] - maximum) / denominator);
-        }
+        const float *const input_row = values + row * columns;
+        float *const output_row = result + row * columns;
+        struct NeuroLogitSum sum;
+        neuro_shifted_exponentials(&sum, input_row, columns);
+        neuro_normalize_logits(output_row, input_row, columns, &sum);
     }
     return NEURO_STATUS_OK;
 }

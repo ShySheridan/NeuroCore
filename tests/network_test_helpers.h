@@ -4,30 +4,34 @@
 #include "network.h"
 #include "tensor_test_helpers.h"
 
-static inline NeuroNetwork *create_network(NeuroNetworkConfig config)
+static inline struct NeuroNetwork *create_network(struct NeuroNetworkConfig config)
 {
-    NeuroNetwork *network = NULL;
+    struct NeuroNetwork *network = NULL;
     CHECK(neuro_network_create(&network, config) == NEURO_STATUS_OK);
     CHECK(network != NULL);
     return network;
 }
 
-static inline void set_parameters(NeuroNetwork *network, NeuroNetworkConfig config,
-                                  const float *weights1, const float *bias1,
-                                  const float *weights2, const float *bias2)
+static inline struct NeuroTensor *matrix_parameter(size_t rows, size_t columns, const float *const values)
 {
-    const NeuroTensorShape w1_shape = {
-        .rank = 2, .dimensions = {config.input_size, config.hidden_size},
-    };
-    const NeuroTensorShape b1_shape = {.rank = 1, .dimensions = {config.hidden_size}};
-    const NeuroTensorShape w2_shape = {
-        .rank = 2, .dimensions = {config.hidden_size, config.output_size},
-    };
-    const NeuroTensorShape b2_shape = {.rank = 1, .dimensions = {config.output_size}};
-    NeuroTensor *w1 = tensor_from_values(w1_shape, weights1, config.input_size * config.hidden_size);
-    NeuroTensor *b1 = tensor_from_values(b1_shape, bias1, config.hidden_size);
-    NeuroTensor *w2 = tensor_from_values(w2_shape, weights2, config.hidden_size * config.output_size);
-    NeuroTensor *b2 = tensor_from_values(b2_shape, bias2, config.output_size);
+    const struct NeuroTensorShape shape = {.rank = 2, .dimensions = {rows, columns}};
+    return tensor_from_values(shape, values, rows * columns);
+}
+
+static inline struct NeuroTensor *vector_parameter(size_t length, const float *const values)
+{
+    const struct NeuroTensorShape shape = {.rank = 1, .dimensions = {length}};
+    return tensor_from_values(shape, values, length);
+}
+
+static inline void set_parameters(struct NeuroNetwork *const network, struct NeuroNetworkConfig config,
+                                  const float *const hidden_weights, const float *const hidden_bias,
+                                  const float *const output_weights, const float *const output_bias)
+{
+    struct NeuroTensor *w1 = matrix_parameter(config.input_size, config.hidden_size, hidden_weights);
+    struct NeuroTensor *b1 = vector_parameter(config.hidden_size, hidden_bias);
+    struct NeuroTensor *w2 = matrix_parameter(config.hidden_size, config.output_size, output_weights);
+    struct NeuroTensor *b2 = vector_parameter(config.output_size, output_bias);
 
     CHECK(neuro_network_set_parameters(network, w1, b1, w2, b2) == NEURO_STATUS_OK);
     neuro_tensor_destroy(&b2);

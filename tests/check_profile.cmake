@@ -1,0 +1,8 @@
+function(check_profile line workload epochs batches)
+    string(REPEAT "[0-9]" 9 digits)
+    set(seconds "[0-9]+\\.${digits} с")
+    set(prefix "Профиль ${workload}, эпох ${epochs}, батчей ${batches}")
+    if(NOT line MATCHES "^${prefix}, forward ${seconds}, backward ${seconds}, epoch ${seconds}$")
+        message(FATAL_ERROR "Неверная строка профилирования ${workload}\n${line}")
+    endif()
+endfunction()

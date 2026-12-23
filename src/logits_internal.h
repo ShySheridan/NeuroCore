@@ -4,10 +4,17 @@
 #include <math.h>
 #include <stddef.h>
 
-/* Вычитает максимум перед вычислением экспонент. Один максимальный элемент
- * исключается из суммы, чтобы log1p сохранял малый вклад остальных логитов. */
-static inline double neuro_shifted_exp_tail(const float *logits, size_t columns,
-                                            double *out_maximum)
+enum { NEURO_CACHED_WEIGHTS = 16 };
+
+struct NeuroLogitSum {
+    double maximum;
+    double tail;
+    double weights[NEURO_CACHED_WEIGHTS];
+};
+
+/* Исключаем один максимум, чтобы log1p сохранил малые слагаемые. */
+static inline void neuro_shifted_exponentials(struct NeuroLogitSum *const sum,
+                                               const float *const logits, size_t columns)
 {
     size_t max_column = 0;
     for (size_t column = 1; column < columns; ++column) {
@@ -16,16 +23,40 @@ static inline double neuro_shifted_exp_tail(const float *logits, size_t columns,
         }
     }
 
-    const double maximum = (double)logits[max_column];
-    double tail = 0.0;
+    sum->maximum = (double)logits[max_column];
+    sum->tail = 0.0;
     for (size_t column = 0; column < columns; ++column) {
+        const double weight = column == max_column ? 1.0 : exp((double)logits[column] - sum->maximum);
         if (column != max_column) {
-            tail += exp((double)logits[column] - maximum);
+            sum->tail += weight;
+        }
+        if (column < NEURO_CACHED_WEIGHTS) {
+            sum->weights[column] = weight;
         }
     }
+}
 
-    *out_maximum = maximum;
-    return tail;
+/* На MNIST вся строка помещается в буфер. Для более широких выходов
+ * пересчитываем остаток без выделения памяти и округления до float. */
+static inline double neuro_logit_weight(const struct NeuroLogitSum *const sum,
+                                        const float *const logits, size_t column)
+{
+    return column < NEURO_CACHED_WEIGHTS
+        ? sum->weights[column] : exp((double)logits[column] - sum->maximum);
+}
+
+static inline void neuro_normalize_logits(float *const out, const float *const logits,
+                                           size_t columns, const struct NeuroLogitSum *const sum)
+{
+    const double inverse_sum = 1.0 / (1.0 + sum->tail);
+    for (size_t column = 0; column < columns; ++column) {
+        out[column] = (float)(neuro_logit_weight(sum, logits, column) * inverse_sum);
+    }
+}
+
+static inline double neuro_sigmoid_from_decay(double logit, double decay)
+{
+    return (logit >= 0.0 ? 1.0 : decay) / (1.0 + decay);
 }
 
 #endif

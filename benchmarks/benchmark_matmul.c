@@ -1,11 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include "matmul_internal.h"
-#include "monotonic_internal.h"
-
 #include <limits.h>
 #include <math.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -17,38 +15,54 @@
 #endif
 #endif
 
-enum { SAMPLE_COUNT = 5, WARMUP_CALLS = 16 };
+#include "matmul_check.h"
+#include "matmul_internal.h"
+#include "monotonic_internal.h"
 
-typedef struct {
+enum {
+    BACKEND_COUNT = 4,
+    SAMPLE_COUNT = 5,
+    WARMUP_CALLS = 16,
+    XOR_CALLS = 250000,
+    LARGE_CALLS = 64,
+    SMALL_CALLS = 1500
+};
+
+struct MatmulCase {
     const char *model;
     const char *operation;
-    size_t rows;
-    size_t inner;
-    size_t columns;
+    struct MatmulShape shape;
     size_t calls;
-} MatmulCase;
+};
 
-typedef struct {
+struct BenchmarkBackend {
     const char *name;
     NeuroMatmulKernel kernel;
-} BenchmarkBackend;
+};
 
-typedef struct {
-    float *out;
-    const float *left;
-    const float *right;
-} MatmulBuffers;
+struct MatmulBuffers {
+    struct NeuroTensor *left;
+    struct NeuroTensor *right;
+    struct NeuroTensor *out;
+    struct NeuroTensor *reference;
+};
 
-typedef struct {
+struct Measurements {
     double median_us;
     double min_us;
     double max_us;
-    double max_absolute;
-    double max_relative;
-} Measurements;
+    double speedup;
+    struct MatmulErrors errors;
+};
+
+struct CaseResult {
+    struct Measurements measurements[BACKEND_COUNT];
+    const char *error;
+    const char *failed_backend;
+};
 
 #ifdef NEUROCORE_HAS_SINGLE_THREAD_ACCELERATE
-static void matmul_accelerate(float *out, const float *left, const float *right,
+static void matmul_accelerate(float *const out, const float *const left, const float *const right,
                              size_t rows, size_t inner_size, size_t columns)
 {
     const int m = (int)rows;
@@ -69,66 +83,62 @@ static NeuroMatmulKernel single_thread_accelerate(void)
         }
     }
 #endif
-#ifdef NEUROCORE_BENCHMARK_ACCELERATE
-    fputs("Однопоточный режим Accelerate недоступен. Замеряются ядра NeuroCore.\n", stderr);
-#endif
     return NULL;
 }
 
-static void fill_matrix(NeuroTensor *matrix, size_t offset)
+static void destroy_buffers(struct MatmulBuffers *const buffers)
 {
-    float *data = neuro_tensor_data(matrix);
-    const size_t count = neuro_tensor_element_count(matrix);
-    for (size_t index = 0; index < count; ++index) {
-        const int value = (int)((index * 17 + offset) % 257) - 128;
-        data[index] = (float)value / 113.0f;
-    }
+    neuro_tensor_destroy(&buffers->reference);
+    neuro_tensor_destroy(&buffers->out);
+    neuro_tensor_destroy(&buffers->right);
+    neuro_tensor_destroy(&buffers->left);
 }
 
-static void multiply_many(NeuroMatmulKernel kernel, const MatmulCase *benchmark,
-                          MatmulBuffers buffers, size_t calls)
+static bool prepare_buffers(struct MatmulBuffers *const buffers, struct MatmulShape shape)
 {
-    for (size_t call = 0; call < calls; ++call) {
-        kernel(buffers.out, buffers.left, buffers.right,
-               benchmark->rows, benchmark->inner, benchmark->columns);
+    const struct NeuroTensorShape output_shape = matrix_shape(shape.rows, shape.columns);
+    if (neuro_tensor_create(&buffers->left, matrix_shape(shape.rows, shape.inner_size)) != NEURO_STATUS_OK ||
+        neuro_tensor_create(&buffers->right, matrix_shape(shape.inner_size, shape.columns)) != NEURO_STATUS_OK ||
+        neuro_tensor_create(&buffers->out, output_shape) != NEURO_STATUS_OK ||
+        neuro_tensor_create(&buffers->reference, output_shape) != NEURO_STATUS_OK) {
+        destroy_buffers(buffers);
+        return false;
     }
+
+    fill_matrix(buffers->left, 0);
+    fill_matrix(buffers->right, 7);
+    if (neuro_matmul_with_backend(buffers->reference, buffers->left, buffers->right, NEURO_MATMUL_C)
+        != NEURO_STATUS_OK) {
+        destroy_buffers(buffers);
+        return false;
+    }
+    return true;
 }
 
-static int compare_samples(const void *left, const void *right)
+static int compare_samples(const void *const left, const void *const right)
 {
     const double a = *(const double *)left;
     const double b = *(const double *)right;
     return (a > b) - (a < b);
 }
 
-static bool compare_results(const float *out, const float *reference, size_t count,
-                            Measurements *measurements)
+static bool measure_kernel(const NeuroMatmulKernel kernel, const struct MatmulCase *const benchmark,
+                           const struct MatmulBuffers *const buffers, struct Measurements *const measurements)
 {
-    for (size_t index = 0; index < count; ++index) {
-        const double magnitude = fabs((double)reference[index]);
-        const double error = fabs((double)out[index] - (double)reference[index]);
-        if (!(error <= 1e-4 + 1e-5 * magnitude)) {
-            fprintf(stderr, "Элемент %zu вышел за допуск, эталон %.9g, результат %.9g.\n",
-                    index, (double)reference[index], (double)out[index]);
-            return false;
-        }
-        measurements->max_absolute = fmax(measurements->max_absolute, error);
-        if (magnitude > 0.0) {
-            measurements->max_relative = fmax(measurements->max_relative, error / magnitude);
-        }
-    }
-    return true;
-}
+    const struct MatmulShape shape = benchmark->shape;
+    float *const out = neuro_tensor_data(buffers->out);
+    const float *const left = neuro_tensor_const_data(buffers->left);
+    const float *const right = neuro_tensor_const_data(buffers->right);
 
-static bool measure_kernel(NeuroMatmulKernel kernel, const MatmulCase *benchmark,
-                           MatmulBuffers buffers, Measurements *measurements)
-{
-    /* В измеряемый интервал входят только повторные вызовы ядра. */
-    multiply_many(kernel, benchmark, buffers, WARMUP_CALLS);
+    for (size_t call = 0; call < WARMUP_CALLS; ++call) {
+        kernel(out, left, right, shape.rows, shape.inner_size, shape.columns);
+    }
     double samples[SAMPLE_COUNT];
     for (size_t sample = 0; sample < SAMPLE_COUNT; ++sample) {
         const uint64_t start = neuro_monotonic_ns();
-        multiply_many(kernel, benchmark, buffers, benchmark->calls);
+        for (size_t call = 0; call < benchmark->calls; ++call) {
+            kernel(out, left, right, shape.rows, shape.inner_size, shape.columns);
+        }
         const uint64_t end = neuro_monotonic_ns();
         if (start == 0 || end <= start) {
             return false;
@@ -143,111 +153,134 @@ static bool measure_kernel(NeuroMatmulKernel kernel, const MatmulCase *benchmark
     return true;
 }
 
-static bool measure_case(const MatmulCase *benchmark, const BenchmarkBackend *backends,
-                         size_t backend_count)
+static const char *check_and_measure(const NeuroMatmulKernel kernel, const struct MatmulCase *const benchmark,
+                                     const struct MatmulBuffers *const buffers, struct Measurements *const result)
 {
-    NeuroTensor *left = NULL;
-    NeuroTensor *right = NULL;
-    NeuroTensor *out = NULL;
-    NeuroTensor *reference = NULL;
-    bool measured = false;
-    const NeuroTensorShape output_shape = {.rank = 2, .dimensions = {benchmark->rows, benchmark->columns}};
-    NeuroStatus status = neuro_tensor_create(&left,
-        (NeuroTensorShape){.rank = 2, .dimensions = {benchmark->rows, benchmark->inner}});
-    if (status == NEURO_STATUS_OK) {
-        status = neuro_tensor_create(&right,
-            (NeuroTensorShape){.rank = 2, .dimensions = {benchmark->inner, benchmark->columns}});
+    const struct MatmulShape shape = benchmark->shape;
+    float *const out = neuro_tensor_data(buffers->out);
+    const float *const left = neuro_tensor_const_data(buffers->left);
+    const float *const right = neuro_tensor_const_data(buffers->right);
+    const size_t count = neuro_tensor_element_count(buffers->out);
+
+    if (neuro_tensor_fill(buffers->out, NAN) != NEURO_STATUS_OK) {
+        return "ошибка заполнения выходной матрицы";
     }
-    if (status == NEURO_STATUS_OK) {
-        status = neuro_tensor_create(&out, output_shape);
+    kernel(out, left, right, shape.rows, shape.inner_size, shape.columns);
+    result->errors = matmul_errors(out, neuro_tensor_const_data(buffers->reference), count);
+    if (result->errors.first_mismatch < count) {
+        return "превышен допуск относительно C";
     }
-    if (status == NEURO_STATUS_OK) {
-        status = neuro_tensor_create(&reference, output_shape);
+    if (!matmul_matches_double(out, left, right, shape)) {
+        return "превышен допуск относительно double";
     }
-    if (status != NEURO_STATUS_OK) {
-        fprintf(stderr, "Не удалось выделить буферы %s %s (код %d).\n",
-                benchmark->model, benchmark->operation, (int)status);
-        goto cleanup;
+    if (!measure_kernel(kernel, benchmark, buffers, result)) {
+        return "ошибка монотонных часов";
+    }
+    return NULL;
+}
+
+static struct CaseResult run_case(const struct MatmulCase *const benchmark,
+                                  const struct BenchmarkBackend *const backends)
+{
+    const struct MatmulShape shape = benchmark->shape;
+    if (shape.rows > INT_MAX || shape.inner_size > INT_MAX || shape.columns > INT_MAX) {
+        return (struct CaseResult){.error = "размеры матриц выходят за диапазон BLAS"};
     }
 
-    /* Все ядра используют одни и те же входные данные и выходной буфер. */
-    fill_matrix(left, 0);
-    fill_matrix(right, 7);
-    const MatmulBuffers buffers = {
-        .out = neuro_tensor_data(out),
-        .left = neuro_tensor_const_data(left),
-        .right = neuro_tensor_const_data(right),
-    };
-    backends[0].kernel(neuro_tensor_data(reference), buffers.left, buffers.right,
-                       benchmark->rows, benchmark->inner, benchmark->columns);
-    const float *expected = neuro_tensor_const_data(reference);
-    const size_t count = neuro_tensor_element_count(reference);
-    double c_median_us = 0.0;
-    for (size_t index = 0; index < backend_count; ++index) {
-        const BenchmarkBackend *backend = &backends[index];
-        if (backend->kernel == NULL) {
+    struct MatmulBuffers buffers = {0};
+    if (!prepare_buffers(&buffers, shape)) {
+        return (struct CaseResult){.error = "не удалось подготовить матрицы"};
+    }
+
+    struct CaseResult result = {0};
+    for (size_t i = 0; i < BACKEND_COUNT; ++i) {
+        if (backends[i].kernel == NULL) {
             continue;
         }
-        (void)neuro_tensor_fill(out, NAN);
-        multiply_many(backend->kernel, benchmark, buffers, 1);
-        Measurements measurements = {0};
-        if (!compare_results(buffers.out, expected, count, &measurements) ||
-            !measure_kernel(backend->kernel, benchmark, buffers, &measurements)) {
-            fprintf(stderr, "Ошибка замера %s %s для %s.\n",
-                    benchmark->model, benchmark->operation, backend->name);
-            goto cleanup;
+        struct Measurements *const current = &result.measurements[i];
+        result.error = check_and_measure(backends[i].kernel, benchmark, &buffers, current);
+        if (result.error != NULL) {
+            result.failed_backend = backends[i].name;
+            break;
         }
-        if (index == 0) {
-            c_median_us = measurements.median_us;
-        }
-        printf("%s,%s,%zu,%zu,%zu,%s,%zu,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\n",
-               benchmark->model, benchmark->operation, benchmark->rows, benchmark->inner,
-               benchmark->columns, backend->name, benchmark->calls, measurements.median_us,
-               measurements.min_us, measurements.max_us, c_median_us / measurements.median_us,
-               measurements.max_absolute, measurements.max_relative);
+        current->speedup = result.measurements[0].median_us / current->median_us;
     }
-    measured = true;
+    destroy_buffers(&buffers);
+    return result;
+}
 
-cleanup:
-    neuro_tensor_destroy(&reference);
-    neuro_tensor_destroy(&out);
-    neuro_tensor_destroy(&right);
-    neuro_tensor_destroy(&left);
-    return measured;
+static bool print_case(const struct MatmulCase *const benchmark, const struct BenchmarkBackend *const backends,
+                       const struct CaseResult *const result)
+{
+    if (result->error != NULL) {
+        const char *const source = result->failed_backend == NULL ? "подготовка" : result->failed_backend;
+        fprintf(stderr, "%s %s, %s — %s.\n", benchmark->model, benchmark->operation, source, result->error);
+        return false;
+    }
+
+    const struct MatmulShape shape = benchmark->shape;
+    for (size_t i = 0; i < BACKEND_COUNT; ++i) {
+        if (backends[i].kernel == NULL) {
+            continue;
+        }
+        const struct Measurements *const values = &result->measurements[i];
+        if (printf("%s,%s,%zu,%zu,%zu,%s,%zu,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\n",
+                   benchmark->model, benchmark->operation, shape.rows, shape.inner_size, shape.columns,
+                   backends[i].name, benchmark->calls, values->median_us, values->min_us, values->max_us,
+                   values->speedup, values->errors.max_absolute, values->errors.max_relative) < 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 int main(void)
 {
-    const MatmulCase cases[] = {
-        {"XOR", "XW1",     4,   2,   4, 250000},
-        {"XOR", "A1W2/dW2", 4,  4,   1, 250000},
-        {"XOR", "dA1",     4,   1,   4, 250000},
-        {"XOR", "dW1",     2,   4,   4, 250000},
-        {"MNIST", "XW1",  64, 784, 128,     64},
-        {"MNIST", "A1W2", 64, 128,  10,   1500},
-        {"MNIST", "dW2", 128,  64,  10,   1500},
-        {"MNIST", "dA1",  64,  10, 128,   1500},
-        {"MNIST", "dW1", 784,  64, 128,     64},
+    const struct MatmulCase cases[] = {
+        {"XOR", "XW1",      {4,   2,   4}, XOR_CALLS},
+        {"XOR", "A1W2/dW2", {4,   4,   1}, XOR_CALLS},
+        {"XOR", "dA1",      {4,   1,   4}, XOR_CALLS},
+        {"XOR", "dW1",      {2,   4,   4}, XOR_CALLS},
+        {"MNIST", "XW1",    {64, 784, 128}, LARGE_CALLS},
+        {"MNIST", "A1W2",   {64, 128,  10}, SMALL_CALLS},
+        {"MNIST", "dW2",   {128,  64,  10}, SMALL_CALLS},
+        {"MNIST", "dA1",    {64,  10, 128}, SMALL_CALLS},
+        {"MNIST", "dW1",   {784,  64, 128}, LARGE_CALLS},
+        {"MNIST", "XW1",    {32, 784, 128}, LARGE_CALLS},
+        {"MNIST", "A1W2",   {32, 128,  10}, SMALL_CALLS},
+        {"MNIST", "dW2",   {128,  32,  10}, SMALL_CALLS},
+        {"MNIST", "dA1",    {32,  10, 128}, SMALL_CALLS},
+        {"MNIST", "dW1",   {784,  32, 128}, LARGE_CALLS},
+        {"MNIST", "XW1",    {16, 784, 128}, LARGE_CALLS},
+        {"MNIST", "A1W2",   {16, 128,  10}, SMALL_CALLS},
+        {"TAIL", "XW1",     {65, 784, 128}, LARGE_CALLS},
+        {"TAIL", "XW1",     {64, 784, 127}, LARGE_CALLS},
+        {"TAIL", "XW1",     {64, 784, 129}, LARGE_CALLS},
     };
-
-    const BenchmarkBackend backends[] = {
+    const NeuroMatmulKernel accelerate = single_thread_accelerate();
+#ifdef NEUROCORE_BENCHMARK_ACCELERATE
+    if (accelerate == NULL &&
+        (fputs("Однопоточный режим Accelerate недоступен. Замеряются ядра NeuroCore.\n", stderr) == EOF ||
+         fflush(stderr) != 0)) {
+        return EXIT_FAILURE;
+    }
+#endif
+    const struct BenchmarkBackend backends[BACKEND_COUNT] = {
         {"C", neuro_matmul_select_kernel(NEURO_MATMUL_C)},
         {"NEON", neuro_matmul_select_kernel(NEURO_MATMUL_NEON)},
         {"ARM64_ASM", neuro_matmul_select_kernel(NEURO_MATMUL_ARM64_ASM)},
-        {"Accelerate", single_thread_accelerate()},
+        {"Accelerate", accelerate},
     };
-    const size_t backend_count = sizeof(backends) / sizeof(backends[0]);
 
-    puts("model,operation,m,k,n,backend,calls,median_us,min_us,max_us,speedup,max_absolute,max_relative");
-    for (size_t index = 0; index < sizeof(cases) / sizeof(cases[0]); ++index) {
-        const MatmulCase *benchmark = &cases[index];
-        if (benchmark->rows > INT_MAX || benchmark->inner > INT_MAX || benchmark->columns > INT_MAX) {
-            fputs("Размеры матриц выходят за диапазон BLAS.\n", stderr);
-            return EXIT_FAILURE;
-        }
-        if (!measure_case(benchmark, backends, backend_count)) {
+    if (puts("model,operation,m,k,n,backend,calls,median_us,min_us,max_us,speedup,max_absolute,max_relative") == EOF ||
+        fflush(stdout) != 0) {
+        return EXIT_FAILURE;
+    }
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const struct CaseResult result = run_case(&cases[i], backends);
+        if (!print_case(&cases[i], backends, &result)) {
             return EXIT_FAILURE;
         }
     }
-    return EXIT_SUCCESS;
+    return fflush(stdout) == 0 && !ferror(stdout) ? EXIT_SUCCESS : EXIT_FAILURE;
 }

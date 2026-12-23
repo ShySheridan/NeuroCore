@@ -4,3 +4,16 @@
 
 /data/mnist/*
 !/data/mnist/.gitkeep
+
+# macOS
+.DS_Store
+/Icon[[:cntrl:]]
+
+# CLion
+/.idea/
+
+# Python
+__pycache__/
+
+# Local test images
+/local-images/

@@ -11,20 +11,19 @@ typedef enum {
     NEURO_MATMUL_ARM64_ASM,
 } NeuroMatmulBackend;
 
-/* Проверяет, доступно ли ядро в текущей сборке. */
 bool neuro_matmul_backend_available(NeuroMatmulBackend backend);
 
-/* Умножает left [M, K] на right [K, N] и записывает произведение
- * в отдельную, заранее выделенную матрицу [M, N]. Ядро выбирает сборка. */
-NeuroStatus neuro_matmul(NeuroTensor *out,
-                        const NeuroTensor *left,
-                        const NeuroTensor *right);
+NeuroMatmulBackend neuro_matmul_default_backend(void);
 
-/* Выполняет ту же операцию выбранным ядром. Для недоступного ядра возвращает
- * NEURO_STATUS_UNSUPPORTED. При ошибке выходная матрица сохраняется. */
-NeuroStatus neuro_matmul_with_backend(NeuroTensor *out,
-                                     const NeuroTensor *left,
-                                     const NeuroTensor *right,
+/* Умножает left [M, K] на right [K, N] и записывает произведение
+ * в отдельную, заранее выделенную матрицу [M, N]. */
+NeuroStatus neuro_matmul(struct NeuroTensor *out,
+                        const struct NeuroTensor *left,
+                        const struct NeuroTensor *right);
+
+NeuroStatus neuro_matmul_with_backend(struct NeuroTensor *out,
+                                     const struct NeuroTensor *left,
+                                     const struct NeuroTensor *right,
                                      NeuroMatmulBackend backend);
 
 #endif
