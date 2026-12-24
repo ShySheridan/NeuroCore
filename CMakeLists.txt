@@ -42,16 +42,16 @@ if(NEUROCORE_ENABLE_UBSAN)
 endif()
 
 add_library(neurocore STATIC
-    src/tensor.c
-    src/matmul.c
-    src/dataset.c
-    src/dense.c
-    src/activation.c
-    src/loss.c
-    src/network.c
-    src/optimizer.c
+    src/core/tensor.c
+    src/core/matmul.c
+    src/core/dataset.c
+    src/core/dense.c
+    src/core/activation.c
+    src/core/loss.c
+    src/core/network.c
+    src/core/optimizer.c
 )
-target_include_directories(neurocore PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_include_directories(neurocore PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/include")
 if(UNIX)
     target_link_libraries(neurocore PRIVATE m)
 endif()
@@ -72,9 +72,9 @@ function(neurocore_check_kernels config)
     endif()
     try_compile(kernels_link "${CMAKE_CURRENT_BINARY_DIR}/check-kernels/${config}"
         SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_arm64.c"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/matmul_neon.c"
-                "${CMAKE_CURRENT_SOURCE_DIR}/asm/matmul_arm64.S"
-        CMAKE_FLAGS "-DINCLUDE_DIRECTORIES:STRING=${CMAKE_CURRENT_SOURCE_DIR}/include;${CMAKE_CURRENT_SOURCE_DIR}/src"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/core/matmul_neon.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/matmul_arm64.S"
+        CMAKE_FLAGS "-DINCLUDE_DIRECTORIES:STRING=${CMAKE_CURRENT_SOURCE_DIR}/src/include;${CMAKE_CURRENT_SOURCE_DIR}/src/core"
         COMPILE_DEFINITIONS ${kernel_definitions}
         LINK_LIBRARIES m
         OUTPUT_VARIABLE kernel_log)
@@ -97,7 +97,7 @@ if(UNIX AND CMAKE_C_COMPILER_ID MATCHES "^(AppleClang|Clang|GNU)$" AND
     else()
         neurocore_check_kernels("${CMAKE_BUILD_TYPE}")
     endif()
-    target_sources(neurocore PRIVATE src/matmul_neon.c asm/matmul_arm64.S)
+    target_sources(neurocore PRIVATE src/core/matmul_neon.c src/asm/matmul_arm64.S)
     target_compile_definitions(neurocore PRIVATE NEUROCORE_BUILD_ARM64_MATMUL=1)
     if(NOT NEUROCORE_MATMUL_BACKEND STREQUAL "C")
         target_compile_definitions(neurocore PRIVATE NEUROCORE_REQUIRE_ARM64_MATMUL=1)
@@ -109,15 +109,15 @@ target_compile_definitions(neurocore PRIVATE
     NEUROCORE_DEFAULT_MATMUL_BACKEND=NEURO_MATMUL_${NEUROCORE_MATMUL_BACKEND}
 )
 
-add_executable(neurocore_xor examples/xor.c)
+add_executable(neurocore_xor src/examples/xor.c)
 target_link_libraries(neurocore_xor PRIVATE neurocore)
 
-add_executable(neurocore_mnist examples/mnist.c)
+add_executable(neurocore_mnist src/examples/mnist.c)
 target_link_libraries(neurocore_mnist PRIVATE neurocore)
 
 if(UNIX)
-    add_executable(benchmark_matmul benchmarks/benchmark_matmul.c)
-    target_include_directories(benchmark_matmul PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_executable(benchmark_matmul src/benchmarks/benchmark_matmul.c)
+    target_include_directories(benchmark_matmul PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/core")
     target_link_libraries(benchmark_matmul PRIVATE neurocore)
     if(APPLE AND CMAKE_C_COMPILER_ID MATCHES "^(AppleClang|Clang)$")
         find_library(neurocore_accelerate Accelerate)
@@ -134,12 +134,12 @@ if(NEUROCORE_ENABLE_PROFILING)
     if(NOT UNIX)
         message(FATAL_ERROR "Training profiling requires a POSIX monotonic clock")
     endif()
-    target_sources(neurocore PRIVATE src/profile.c)
+    target_sources(neurocore PRIVATE src/core/profile.c)
     target_compile_definitions(neurocore PRIVATE NEUROCORE_ENABLE_PROFILING=1)
     foreach(neurocore_example IN ITEMS neurocore_xor neurocore_mnist)
-        target_sources(${neurocore_example} PRIVATE examples/profile_report.c)
+        target_sources(${neurocore_example} PRIVATE src/examples/profile_report.c)
         target_compile_definitions(${neurocore_example} PRIVATE NEUROCORE_ENABLE_PROFILING=1)
-        target_include_directories(${neurocore_example} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_include_directories(${neurocore_example} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/core")
     endforeach()
 endif()
 
@@ -150,9 +150,9 @@ if(BUILD_TESTING)
         target_link_libraries(test_${neurocore_test} PRIVATE neurocore)
         add_test(NAME ${neurocore_test} COMMAND test_${neurocore_test})
     endforeach()
-    target_include_directories(test_gradient PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    add_executable(test_matmul_route tests/test_matmul_route.c src/matmul.c src/tensor.c)
-    target_include_directories(test_matmul_route PRIVATE include src)
+    target_include_directories(test_gradient PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/core")
+    add_executable(test_matmul_route tests/test_matmul_route.c src/core/matmul.c src/core/tensor.c)
+    target_include_directories(test_matmul_route PRIVATE src/include src/core)
     target_compile_definitions(test_matmul_route PRIVATE NEUROCORE_TEST_MATMUL_ROUTE=1
         NEUROCORE_DEFAULT_MATMUL_BACKEND=NEURO_MATMUL_ARM64_ASM)
     if(UNIX)
@@ -160,16 +160,16 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME matmul_route COMMAND test_matmul_route)
 
-    target_sources(test_workspace PRIVATE src/tensor.c src/network.c)
+    target_sources(test_workspace PRIVATE src/core/tensor.c src/core/network.c)
     target_compile_definitions(test_workspace PRIVATE NEUROCORE_TRACE_TENSOR_ALLOCATIONS=1)
     set_tests_properties(workspace PROPERTIES FAIL_REGULAR_EXPRESSION "reuse:alloc")
-    target_include_directories(test_workspace PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_include_directories(test_workspace PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/core")
     if(NEUROCORE_ENABLE_PROFILING)
         target_compile_definitions(test_workspace PRIVATE NEUROCORE_ENABLE_PROFILING=1)
     endif()
     if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(test_bounds tests/test_bounds.c)
-        target_include_directories(test_bounds PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_include_directories(test_bounds PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/core")
         target_link_libraries(test_bounds PRIVATE neurocore)
         add_test(NAME bounds COMMAND test_bounds)
     endif()
@@ -178,8 +178,8 @@ if(BUILD_TESTING)
         "-DPROFILE=${NEUROCORE_ENABLE_PROFILING}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_xor.cmake")
 
-    target_include_directories(test_matmul PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_include_directories(test_matmul_backends PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_include_directories(test_matmul PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/core")
+    target_include_directories(test_matmul_backends PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/core")
     target_compile_definitions(test_matmul_backends PRIVATE
         NEUROCORE_EXPECTED_MATMUL_BACKEND=NEURO_MATMUL_${NEUROCORE_MATMUL_BACKEND})
     set_tests_properties(matmul_backends PROPERTIES SKIP_RETURN_CODE 77)

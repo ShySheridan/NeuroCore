@@ -4,14 +4,14 @@
 #include <stddef.h>
 
 enum {
-    TRAIN_ROWS = 65,
-    TEST_ROWS = 67,
-    TEST_EPOCHS = 4,
+  TRAIN_ROWS = 65,
+  TEST_ROWS = 67,
+  TEST_EPOCHS = 4,
 };
 
 struct MnistReference {
-    float train_losses[TEST_EPOCHS];
-    double test_loss;
+  float train_losses[TEST_EPOCHS];
+  double test_loss;
 };
 
 /* Вызывает обучение для целой матрицы и считает тестовую потерю по каждому

@@ -17,7 +17,7 @@ class Mutation(NamedTuple):
     diagnostic: str
 
 
-MNIST = "examples/mnist.c"
+MNIST = "src/examples/mnist.c"
 CASES = (
     Mutation("no_shuffle", MNIST,
              r"shuffle_indices\(split->indices,\s*split->count,\s*state\)",
@@ -31,29 +31,29 @@ CASES = (
              "0.111111, metrics.accuracy", "mnist", "Потери"),
     Mutation("three_classes", MNIST, r"digit < NEURO_MNIST_CLASSES",
              "digit < 3", "mnist", "Ожидалось 66"),
-    Mutation("backend", "src/matmul.c", r"neuro_matmul_default_backend\(\)",
+    Mutation("backend", "src/core/matmul.c", r"neuro_matmul_default_backend\(\)",
              "NEURO_MATMUL_C", "matmul_route", "check failed"),
-    Mutation("shuffle_first_64", "src/dataset.c", r"remaining = count;",
+    Mutation("shuffle_first_64", "src/core/dataset.c", r"remaining = count;",
              "remaining = count > 64 ? 64 : count;", "dataset", "check failed"),
     Mutation("last_accuracy", MNIST, r"row < batch->rows;",
              "row + (batch->rows < 64) < batch->rows;", "mnist", "Ожидалось 67"),
     Mutation("exponent", MNIST, r"train loss %.6f", "train loss %.6fe+99",
              "mnist", "Неверная строка эпохи"),
-    Mutation("or", "examples/xor.c", r"\{true,\s*true,\s*false\}",
+    Mutation("or", "src/examples/xor.c", r"\{true,\s*true,\s*false\}",
              "{true, true, true}", "xor", "Ожидалось 1 XOR 1 = 0"),
-    Mutation("profile_stdout", "examples/profile_report.c", r'fprintf\(stderr,\s*"Профиль',
+    Mutation("profile_stdout", "src/examples/profile_report.c", r'fprintf\(stderr,\s*"Профиль',
              'fprintf(stdout, "Профиль', "mnist", "Неверная строка эпохи"),
-    Mutation("no_workspace", "src/network.c", r"return update;",
+    Mutation("no_workspace", "src/core/network.c", r"return update;",
              "workspace_destroy(&network->training); return update;", "workspace", "reuse:alloc"),
-    Mutation("unshifted_weights", "src/dense.c", r"if \(categorical != NULL\)",
+    Mutation("unshifted_weights", "src/core/dense.c", r"if \(categorical != NULL\)",
              "if (categorical != NULL && grad_inputs == NULL)", "gradient", "Ожидалось"),
-    Mutation("rounded_gradient", "src/loss.c", r"(out\.non_target\[.*?\] = )gradient;",
+    Mutation("rounded_gradient", "src/core/loss.c", r"(out\.non_target\[.*?\] = )gradient;",
              r"\1(float)gradient;", "gradient", "derivative < 0"),
-    Mutation("lost_residual", "src/loss.c", r"const double low = other - \(high - value\);",
+    Mutation("lost_residual", "src/core/loss.c", r"const double low = other - \(high - value\);",
              "const double low = 0.0;", "loss", "check failed"),
-    Mutation("subtract_one", "src/loss.c", r"-others \* scale",
+    Mutation("subtract_one", "src/core/loss.c", r"-others \* scale",
              "((double)probabilities[target] - 1.0) * scale + 0.0 * others", "loss", "check failed"),
-    Mutation("no_probabilities", "src/loss.c", r"neuro_normalize_logits\(out.values, logits, columns, &sum\);",
+    Mutation("no_probabilities", "src/core/loss.c", r"neuro_normalize_logits\(out.values, logits, columns, &sum\);",
              "out.values[0] = 0.0f;", "gradient", "check failed"),
 )
 TARGETS = {"mnist": "neurocore_mnist", "xor": "neurocore_xor", "dataset": "test_dataset",
@@ -111,7 +111,7 @@ def main():
         build = Path(work) / "build"
         source.mkdir()
         shutil.copyfile(project / "CMakeLists.txt", source / "CMakeLists.txt")
-        for folder in ("include", "src", "tests", "asm", "examples", "benchmarks", "cmake", "scripts"):
+        for folder in ("src", "tests", "cmake", "scripts"):
             shutil.copytree(project / folder, source / folder)
         subprocess.run(["cmake", "-S", source, "-B", build, "-DCMAKE_BUILD_TYPE=Release",
                         "-DNEUROCORE_ENABLE_PROFILING=ON"], check=True, stdout=subprocess.DEVNULL)
